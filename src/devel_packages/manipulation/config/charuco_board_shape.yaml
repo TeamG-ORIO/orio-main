@@ -1,0 +1,56 @@
+# Measured shape of the printed ChArUco board (static_cam_calib.py intrinsics).
+# Corner positions in units of one square. Delete this file after flattening or
+# reprinting the board, or pass --flat-board.
+board: orio-charuco-5x5-30mm-4x4
+date: 2026-11-20 16:38
+session: logging/calib/orbbec/intrinsics_20261120_162820
+out_of_plane_mm: 3.11
+shape_in_squares:
+- - 1.0
+  - 1.0
+  - 0.0
+- - 1.997315
+  - 0.998724
+  - -0.021907
+- - 2.997725
+  - 0.998503
+  - -0.015954
+- - 4.0
+  - 1.0
+  - 0.0
+- - 1.002367
+  - 2.003241
+  - -0.044417
+- - 1.998726
+  - 2.00276
+  - -0.050281
+- - 2.999712
+  - 2.002644
+  - -0.034034
+- - 3.999842
+  - 2.004799
+  - 0.002418
+- - 1.003381
+  - 3.009451
+  - -0.101303
+- - 2.001308
+  - 3.009534
+  - -0.096807
+- - 3.001273
+  - 3.010792
+  - -0.059659
+- - 4.002363
+  - 3.013017
+  - -0.013677
+- - 1.008526
+  - 4.008099
+  - -0.076422
+- - 2.002801
+  - 4.011122
+  - -0.090069
+- - 3.002204
+  - 4.013313
+  - -0.038421
+- - 4.002268
+  - 4.016677
+  - 0.0

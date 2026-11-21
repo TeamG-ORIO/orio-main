@@ -1,0 +1,57 @@
+# orbbec colour intrinsics, static_cam_calib.py intrinsics, 2026-11-20 16:38
+# 31 views, reprojection RMS 0.136 px. ROS camera_info format.
+image_width: 2048
+image_height: 1536
+camera_name: orbbec
+camera_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 1745.4458315237644
+  - 0.0
+  - 1030.7176152756476
+  - 0.0
+  - 1744.480562058572
+  - 767.757850999974
+  - 0.0
+  - 0.0
+  - 1.0
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data:
+  - 0.15844709259062695
+  - -0.42153420441108524
+  - -0.0005782375840769816
+  - 0.0008479931275402586
+  - 0.3549611747689687
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+projection_matrix:
+  rows: 3
+  cols: 4
+  data:
+  - 1745.4458315237644
+  - 0.0
+  - 1030.7176152756476
+  - 0.0
+  - 0.0
+  - 1744.480562058572
+  - 767.757850999974
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0

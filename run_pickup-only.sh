@@ -140,7 +140,7 @@ run_log_paths dexnet_pnp
 log_filter_start '\[Pick\]|\[Place\]'
 
 # The stack shared with run_full_demo.sh (same stack dir); stop_all.sh stops it.
-STACK_SERVICES=(roscore control_pc_fi control_pc_ros planner zed xtion perception)
+STACK_SERVICES=(roscore control_pc_fi control_pc_ros planner zed xtion orbbec perception)
 STACK_CONTAINERS=("$CONTAINER" "$DEXNET_CONTAINER" "$SUCTION_CONTAINER" "$PERCEPTION_CONTAINER" orio_cameras)
 
 # ── Teardown (this run only) ─────────────────────────────────────────────────
@@ -175,6 +175,7 @@ follow roscore roscore
 follow "$PLANNER" planner
 [ "${ORIO_USE_ZED:-0}" -eq 1 ] && follow cameras zed
 follow cameras xtion
+[ "${ORIO_ORBBEC:-0}" = 1 ] && follow cameras orbbec
 follow perception perception
 
 if [ "$FRESH" -eq 1 ]; then
@@ -218,6 +219,8 @@ else
     zed_bringup NONE || exit 1
 fi
 xtion_bringup || exit 1
+# The Orbbec (third camera) is opt-in: ORIO_ORBBEC=1 (docs/ORBBEC.md). Nothing here uses it yet.
+[ "${ORIO_ORBBEC:-0}" = 1 ] && { orbbec_bringup || exit 1; }
 
 perception_bringup "backend=$PLANNER"
 

@@ -48,6 +48,7 @@ bash run_pickup-only.sh
 | `--no-logging` | Do not record this run. |
 | `--live` | Also show the recording in an open `rerun` viewer. |
 | `--fresh` | Stop everything first and start from scratch. |
+| `ORIO_ORBBEC=1` (set before the command) | Also start the Orbbec, the third camera (`docs/ORBBEC.md`). Nothing uses it yet. |
 | `-h`, `--help` | Show help and exit. |
 
 **Examples:**
@@ -133,8 +134,8 @@ bash run_full_demo.sh
 | `--settle-s S` | Wait this long after each arm move before the next one (default 0 = no wait). |
 | `--no-flat-pick` | Pick from the bin with the old arm positions. By default arm 1 keeps joints 3 and 5 near 0 (less twisted) and turns the wrist as little as it can. A grasp it can't reach that way is skipped and the bin scanned again. |
 | `--offset-x M`, `--offset-y M` | Move every pick from the input bin by this many metres (default x 0.01, y -0.07). |
-| `--label-offset-x M`, `--label-offset-y M` | Move where arm 2 puts the label by this many metres (arm 2's directions; default 0). |
-| `--zone-pick-offset-x M`, `--zone-pick-offset-y M` | Move where arm 1 picks in a label zone by this many metres (arm 1's directions, like `--offset-x/y`; default x -0.01, y -0.01). |
+| `--label-offset-x M`, `--label-offset-y M` | Move where arm 2 puts the label by this many metres (arm 2's directions; default x 0, y 0.01). |
+| `--zone-pick-offset-x M`, `--zone-pick-offset-y M` | Move where arm 1 picks in a label zone by this many metres (arm 1's directions, like `--offset-x/y`; default x 0.01, y -0.01). |
 | `--min-q Q` | Lowest grasp score (0 to 1) to accept. Default 0.10 (DexNet: 0.30). |
 | `--planner NAME` | `suction` (default) or `dexnet` (see `docs/DEXNET.md`). |
 | `--checkpoint TAG` | Which grasp network to use (a run tag or a file path). |
@@ -148,6 +149,7 @@ bash run_full_demo.sh
 | `--no-logging` | Do not record this run. |
 | `--live` | Also show the recording in an open `rerun` viewer. |
 | `--fresh` | Stop everything first and start from scratch. |
+| `ORIO_ORBBEC=1` (set before the command) | Also start the Orbbec, the third camera (`docs/ORBBEC.md`). Nothing uses it yet. |
 | `-h`, `--help` | Show help and exit. |
 
 **Examples:**
@@ -241,6 +243,29 @@ read. It prints how much of the depth image was valid and the median range, whic
 quick way to tell whether the camera is actually seeing the bin. If the Xtion does not
 start after five tries it says so and stops; see `docs/TROUBLESHOOTING.md` for the
 camera's known start-up failure.
+
+---
+
+## `snap_orbbec.sh`
+
+Saves one picture of what the Orbbec (the third camera) sees: colour and depth. Like
+`snap_xtion.sh`, it uses the running stack if there is one, otherwise it starts only what it
+needs and stops it again afterwards. See `docs/ORBBEC.md`.
+
+**Base command:**
+
+```bash
+bash snap_orbbec.sh
+```
+
+| Option | Description |
+| --- | --- |
+| `[outdir]` | Where to save. Default: `logging/orbbec/<timestamp>/`. |
+| `--keep` | Leave the camera and containers running afterwards. |
+| `-h`, `--help` | Print the usage header and exit. |
+
+Each run writes `color.png`, `preview.png`, `color.npy`, `depth.npy` (metres), `K.npy` and
+`T_arm1_cam.npy` (where the camera is, in arm 1's frame).
 
 ---
 
@@ -342,4 +367,39 @@ python3 src/devel_packages/orio_bringup/lock_arms.py
 python3 src/devel_packages/orio_bringup/lock_arms.py 1          # lock robot 1
 python3 src/devel_packages/orio_bringup/lock_arms.py --unlock 1 # unlock robot 1
 python3 src/devel_packages/orio_bringup/lock_arms.py --end-effector-status 1   # just report it
+```
+
+---
+
+## `calibrate_cam.sh`
+
+Finds where a fixed camera (by default the Orbbec) sits relative to arm 1. You mount the
+printed ChArUco board on arm 1 and move the arm by hand. The tool takes pictures on its own
+whenever the arm is still in a new pose, then works out the camera's position. Run the
+steps in order. Close any other program using the camera (such as an `ffplay` preview) first.
+
+**Base command:**
+
+```bash
+bash calibrate_cam.sh <step> [options]
+```
+
+| Step / Option | Description |
+| --- | --- |
+| `board` | Write the board to print: `logging/calib/board/*.pdf`. Print at 100%. |
+| `intrinsics` | Step 1: hold the board in front of the camera in many places and angles. Saves the lens settings. |
+| `handeye` | Step 2: board on arm 1, arm in guide mode. Saves `manipulation/config/<name>_tf.yaml`. |
+| `verify --session <dir>` | Step 3: live check of the result while you move the arm. |
+| `solve --session <dir>` | Recompute a saved step 2, e.g. `--drop 3,17` to leave out bad pictures. |
+| `--square <mm>` | The square size you measured on your print (default 30). |
+| `--name <name>` | Camera name for the output files (default `orbbec`). |
+| `--device`, `--size`, `--topic` | Which camera feed to read (default `/dev/video0` at 2048x1536). |
+
+**Examples:**
+
+```bash
+bash calibrate_cam.sh board
+bash calibrate_cam.sh intrinsics --square 29.9
+bash calibrate_cam.sh handeye --square 29.9
+bash calibrate_cam.sh verify --session logging/calib/orbbec/handeye_20261120_160000
 ```

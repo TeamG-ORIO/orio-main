@@ -15,7 +15,7 @@
 #   health      container_up roscore_up topic_live zed_depth_mode
 #   control PC  control_pc_bringup control_pc_teardown (robot 1, iam-doc)
 #               luisa_bringup luisa_kill_session luisa_kill_stack (robot 2, iam-luisa)
-#   services    main_container_bringup xtion_bringup zed_bringup zed_stop
+#   services    main_container_bringup xtion_bringup zed_bringup zed_stop orbbec_bringup
 #               planner_resolve planner_bringup perception_bringup ffs_bringup ffs_wait
 #               label_seg_bringup label_seg_wait
 #               recorder_start recorder_flush pneumatics_start pneumatics_wait vacuum_off
@@ -76,6 +76,9 @@ XTION_TOPIC="${XTION_TOPIC:-/camera/rgb/image_raw}"
 XTION_HIRES="${ORIO_XTION_HIRES:-1}"
 XTION_HIRES_TOPIC=/camera/rgb_hires/image_raw
 ZED_TOPIC="${ZED_TOPIC:-/zedm/zed_node/rgb/image_rect_color}"
+# The Orbbec Astra Pro Plus (third camera, opt-in with ORIO_ORBBEC=1; docs/ORBBEC.md).
+ORBBEC_TOPIC="${ORBBEC_TOPIC:-/orbbec/color/image_raw}"
+ORBBEC_WS=/home/ros_ws/src/git_packages/orbbec_ws   # its driver's catkin workspace, in the container
 
 # The host perception venv (py3.10): the only interpreter with both rospy and rerun, which
 # the run recorder needs.
@@ -94,6 +97,7 @@ CTRL_PC_STARTED=0
 LUISA_STARTED=0
 CONTAINER_STARTED=0
 XTION_STARTED=0
+ORBBEC_STARTED=0
 RECORDER_PID=""
 PIDS=()
 
@@ -606,6 +610,7 @@ main_container_bringup() {
     CONTAINER_STARTED=1
     stop_detached zed
     stop_detached xtion
+    stop_detached orbbec
     log "starting main docker container…"
     # ORIO_NO_TTY=1: detached, no -it (it runs backgrounded through a pipe, with no TTY).
     run_bg docker bash -lc "ORIO_NO_TTY=1 ORIO_LOGGING=${ORIO_LOGGING:-1} bash '$DOCKER_DIR/run_orio.sh'"
@@ -704,6 +709,49 @@ xtion_bringup() {
         log "  See docs/TROUBLESHOOTING.md. Aborting."
         return 1
     fi
+}
+
+# The Orbbec Astra Pro Plus, the third camera (docs/ORBBEC.md). Opt-in: the run scripts call
+# this only with ORIO_ORBBEC=1. Its driver lives in its own catkin workspace (built once by
+# orio_bringup/orbbec/build_orbbec_driver.sh). Start it after the Xtion: both are USB 2 cameras
+# on the same bus. Its depth half has failed to enumerate after a power cycle (kernel
+# "error -71") while the colour half still showed up, so that is checked first.
+# Sets ORBBEC_STARTED=1 when it started the driver.
+orbbec_bringup() {
+    local attempts="${ORIO_CAM_ATTEMPTS:-3}" attempt=0
+    if [ "$CAMS_FRESH" -eq 0 ] && topic_live "$ORBBEC_TOPIC"; then
+        log "Orbbec already publishing."
+        return 0
+    fi
+    if ! docker exec "$CONTAINER" test -f "$ORBBEC_WS/devel/setup.bash"; then
+        log "ORBBEC DRIVER NOT BUILT. Build it once with:"
+        log "  bash src/devel_packages/orio_bringup/orbbec/build_orbbec_driver.sh"
+        log "Aborting."
+        return 1
+    fi
+    if ! lsusb -d 2bc5:060f >/dev/null 2>&1; then
+        log "ORBBEC DEPTH SENSOR NOT ON USB (lsusb has no 2bc5:060f)."
+        lsusb -d 2bc5:050f >/dev/null 2>&1 && log "Its colour camera is there, so the depth half failed to start (dmesg: error -71)."
+        log "Unplug the Orbbec and plug it back in (a port on the PC itself, not a hub), then re-run."
+        log "Aborting."
+        return 1
+    fi
+    ORBBEC_STARTED=1
+    while [ "$attempt" -lt "$attempts" ]; do
+        attempt=$(( attempt + 1 ))
+        log "starting Orbbec (attempt $attempt/$attempts)…"
+        stop_detached orbbec
+        docker exec "$CONTAINER" bash -c "pkill -f orbbec_only.launch" >/dev/null 2>&1 || true
+        start_detached orbbec docker exec "$CONTAINER" bash -c \
+            "source $ORBBEC_WS/devel/setup.bash && roslaunch manipulation orbbec_only.launch"
+        wait_for_topic_publishing "$ORBBEC_TOPIC" 25 && return 0
+        log "Orbbec did not publish on attempt $attempt — retrying…"
+    done
+    echo
+    log "CAMERA NOT PUBLISHING: $ORBBEC_TOPIC (Orbbec) after $attempts attempts. Check the"
+    log "[cameras] lines above; if the driver says \"No device found\", replug the Orbbec."
+    log "See docs/ORBBEC.md. Aborting."
+    return 1
 }
 
 # ── Grasp planner ────────────────────────────────────────────────────────────

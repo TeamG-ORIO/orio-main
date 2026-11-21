@@ -1,0 +1,57 @@
+# orbbec colour intrinsics at 640x480, rescaled from orbbec_rgb_intrinsics.yaml (2048x1536) by static_cam_calib.py export-intrinsics.
+# ROS camera_info format.
+image_width: 640
+image_height: 480
+camera_name: orbbec_color
+camera_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 545.4518223511764
+  - 0.0
+  - 321.75550477363987
+  - 0.0
+  - 545.1501756433038
+  - 239.58057843749188
+  - 0.0
+  - 0.0
+  - 1.0
+distortion_model: plumb_bob
+distortion_coefficients:
+  rows: 1
+  cols: 5
+  data:
+  - 0.15844709259062695
+  - -0.42153420441108524
+  - -0.0005782375840769816
+  - 0.0008479931275402586
+  - 0.3549611747689687
+rectification_matrix:
+  rows: 3
+  cols: 3
+  data:
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+projection_matrix:
+  rows: 3
+  cols: 4
+  data:
+  - 545.4518223511764
+  - 0.0
+  - 321.75550477363987
+  - 0.0
+  - 0.0
+  - 545.1501756433038
+  - 239.58057843749188
+  - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+  - 0.0

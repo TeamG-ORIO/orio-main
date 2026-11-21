@@ -62,12 +62,12 @@
 #                                           # world-frame XY correction (metres) added to
 #                                           #   every input-bin grasp before the arm moves
 #                                           #   (default x 0.01, y -0.07)
-#   bash run_full_demo.sh --label-offset-x 0.0 --label-offset-y 0.0
+#   bash run_full_demo.sh --label-offset-x 0.0 --label-offset-y 0.01
 #                                           # same, for arm 2's label placement (arm 2's frame)
-#                                           #   (default 0, 0)
-#   bash run_full_demo.sh --zone-pick-offset-x -0.01 --zone-pick-offset-y -0.01
+#                                           #   (default x 0, y 0.01)
+#   bash run_full_demo.sh --zone-pick-offset-x 0.01 --zone-pick-offset-y -0.01
 #                                           # same, for arm 1's pick in a label zone (arm 1's frame)
-#                                           #   (default x -0.01, y -0.01)
+#                                           #   (default x 0.01, y -0.01)
 #   bash run_full_demo.sh --min-q 0.2     # lowest planner score accepted (default 0.10)
 #   bash run_full_demo.sh --max-tilt-deg 30
 #   bash run_full_demo.sh --planner dexnet
@@ -82,7 +82,8 @@
 # Env: ORIO_CONTAINER, ORIO_ROS1_CONTAINER, ORIO_CTRL_PC_USER/HOST/FI_PATH/ROBOT_IP,
 #      ORIO_LUISA_HOST/ROBOT_NUM/IP, ORIO_MASTER_IP, ORIO_CAM_ATTEMPTS,
 #      ORIO_PNP_OFFSET_X/Y, ORIO_LABEL_OFFSET_X/Y, ORIO_ZONE_PICK_OFFSET_X/Y, ORIO_GRASPING, SUCTION_CHECKPOINT,
-#      ORIO_FFS_DIR/CHECKPOINT/SCALE/ITERS (see run_ffs.sh).
+#      ORIO_FFS_DIR/CHECKPOINT/SCALE/ITERS (see run_ffs.sh),
+#      ORIO_ORBBEC=1 (also start the Orbbec, the third camera; docs/ORBBEC.md).
 #
 # The bring-up steps live in src/devel_packages/orio_bringup/stack.sh.
 set -uo pipefail
@@ -112,8 +113,8 @@ UNLOCK=1
 PNP_OFFSET_X="${ORIO_PNP_OFFSET_X:-0.01}"
 PNP_OFFSET_Y="${ORIO_PNP_OFFSET_Y:--0.07}"
 LABEL_OFFSET_X="${ORIO_LABEL_OFFSET_X:-0.0}"
-LABEL_OFFSET_Y="${ORIO_LABEL_OFFSET_Y:-0.0}"
-ZONE_PICK_OFFSET_X="${ORIO_ZONE_PICK_OFFSET_X:--0.01}"
+LABEL_OFFSET_Y="${ORIO_LABEL_OFFSET_Y:-0.01}"
+ZONE_PICK_OFFSET_X="${ORIO_ZONE_PICK_OFFSET_X:-0.01}"
 ZONE_PICK_OFFSET_Y="${ORIO_ZONE_PICK_OFFSET_Y:--0.01}"
 PLANNER="${ORIO_PLANNER:-suction}"
 SUCTION_CKPT="${SUCTION_CHECKPOINT:-}"
@@ -200,7 +201,7 @@ LOG_FILTER_COLOR="38;5;231"
 log_filter_start '\[FetchInput\]|\[DropToZone\]|\[RetrieveFromZone\]|\[PlaceOutput\]|\[GetLabel\]|\[ApplyLabel\]|\[TaskSelector\]|\[ZoneManager\]|\[RFID\]|\[ORIO\]|Recovery\]|\[Pause\]|\[Stop\]|\[Dashboard\]|\[desk\]' 0 \
     '\[ApplyLabel\] (Entering state \(zones|No zone needs label)|\[TaskSelector\] (Evaluating zone states|. wait \(no actionable zones\))'
 
-STACK_SERVICES=(roscore control_pc_fi control_pc_ros planner zed ffs label_seg xtion perception rfid)
+STACK_SERVICES=(roscore control_pc_fi control_pc_ros planner zed ffs label_seg xtion orbbec perception rfid)
 STACK_CONTAINERS=("$CONTAINER" "$DEXNET_CONTAINER" "$SUCTION_CONTAINER" "$FFS_CONTAINER" "$LABEL_SEG_CONTAINER" "$PERCEPTION_CONTAINER" orio_cameras)
 
 # ── Teardown (this run only) ─────────────────────────────────────────────────
@@ -235,6 +236,7 @@ follow "$PLANNER" planner
 [ "$USE_ZED" -eq 1 ] && follow ffs ffs
 [ "$USE_ZED" -eq 1 ] && follow label_seg label_seg
 follow cameras xtion
+[ "${ORIO_ORBBEC:-0}" = 1 ] && follow cameras orbbec
 follow perception perception
 [ "$USE_RFID" -eq 1 ] && follow rfid rfid
 
@@ -303,6 +305,8 @@ elif ! zed_bringup NONE; then
     exit 1
 fi
 xtion_bringup || exit 1
+# The Orbbec (third camera) is opt-in: ORIO_ORBBEC=1. Nothing in the sequence uses it yet.
+[ "${ORIO_ORBBEC:-0}" = 1 ] && { orbbec_bringup || exit 1; }
 
 # Fast-FoundationStereo (label depth from the ZED pair: /ffs/compute). Started here and
 # waited for after perception, so the two load their models together.

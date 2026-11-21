@@ -83,3 +83,4 @@ research/prm/
 # Local review images and temporary test scripts (never commit)
 rgbd_v4_labelzone_review/
 src/devel_packages/orio/tmp_*.py
+src/git_packages/orbbec_ws/

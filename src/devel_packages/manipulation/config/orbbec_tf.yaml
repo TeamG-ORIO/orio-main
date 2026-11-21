@@ -1,0 +1,12 @@
+# panda_link0 (arm 1) -> orbbec colour optical frame. static_cam_calib.py handeye, 2026-11-20 17:38
+# 27 captures, 2.57 px RMS, 1 sigma 0.7/0.7/0.6 mm. Session: logging/calib/orbbec/handeye_20261120_172212_resume
+pose:
+  rotation:
+    w: -0.01754591590092704
+    x: -0.016820549310556047
+    y: 0.9991787018630094
+    z: -0.03242116129074165
+  translation:
+    x: 0.3768779900866822
+    y: 0.29192691192838593
+    z: 0.995384106895778
