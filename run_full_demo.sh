@@ -52,6 +52,15 @@
 #                                           #   (arm 2 will sit in its recovery GUI)
 #   bash run_full_demo.sh --no-zone-rescan  # do not look at a label zone again after arm 1
 #                                           #   picks from it (it then counts as empty)
+#   bash run_full_demo.sh --no-drop-recovery # an item the pick cup loses on the way opens the
+#                                           #   recovery window, as before (and no Orbbec)
+#   bash run_full_demo.sh --drop-new-reference # take a new empty-table picture at start-up
+#                                           #   (both arms home, table clear) instead of the
+#                                           #   saved one (logging/orbbec_pick/reference/)
+#   bash run_full_demo.sh --drop-pick-retries 1 # a lost item's pick that comes up empty is
+#                                           #   tried again N times (default 1)
+#   bash run_full_demo.sh --drop-offset-x 0 --drop-offset-y 0 # XY correction (metres, arm 1)
+#                                           #   for a pick off the table
 #   bash run_full_demo.sh --no-rfid       # skip the RFID node and label registration
 #   bash run_full_demo.sh --no-inventory  # RFID on, but no inventory window
 #   bash run_full_demo.sh --no-unlock     # do not unlock + prime both arms at start
@@ -83,7 +92,15 @@
 #      ORIO_LUISA_HOST/ROBOT_NUM/IP, ORIO_MASTER_IP, ORIO_CAM_ATTEMPTS,
 #      ORIO_PNP_OFFSET_X/Y, ORIO_LABEL_OFFSET_X/Y, ORIO_ZONE_PICK_OFFSET_X/Y, ORIO_GRASPING, SUCTION_CHECKPOINT,
 #      ORIO_FFS_DIR/CHECKPOINT/SCALE/ITERS (see run_ffs.sh),
-#      ORIO_ORBBEC=1 (also start the Orbbec, the third camera; docs/ORBBEC.md).
+#      ORIO_ORBBEC=0 (do not start the Orbbec: no lost-item recovery).
+#
+# Lost items: when the pick cup lets go of an item on the way to a label zone or the
+# output, both arms go home, the Orbbec (third camera, over the table) compares the table
+# with the saved picture of it empty, and arm 1 picks the item at its centroid and
+# carries on where it was going. An item not on the table is looked for in the label
+# zones (ZED), else taken to be back in the input bin. Each look is saved to
+# logging/demo/<stamp>.drops/. The empty-table picture is logging/orbbec_pick/reference/
+# (run_orbbec_pick.sh --new-reference, or --drop-new-reference here). See docs/ORBBEC.md.
 #
 # The bring-up steps live in src/devel_packages/orio_bringup/stack.sh.
 set -uo pipefail
@@ -121,6 +138,8 @@ SUCTION_CKPT="${SUCTION_CHECKPOINT:-}"
 MIN_Q=""
 FRESH=0
 SKIP_ITEM_SETUP=0
+# The Orbbec finds lost items (full_sequence.py RecoverDrop); on unless --no-drop-recovery.
+DROP_RECOVERY=1
 SM_EXTRA=()
 while [ $# -gt 0 ]; do
     arg="$1"; shift
@@ -144,6 +163,14 @@ while [ $# -gt 0 ]; do
         --skip-item-setup) SKIP_ITEM_SETUP=1; SM_EXTRA+=(--skip-item-setup) ;;
         --no-zed)        USE_ZED=0; SM_EXTRA+=(--no-zone-rescan) ;;
         --no-zone-rescan) SM_EXTRA+=(--no-zone-rescan) ;;
+        --no-drop-recovery) DROP_RECOVERY=0; SM_EXTRA+=(--no-drop-recovery) ;;
+        --drop-new-reference) SM_EXTRA+=(--drop-new-reference) ;;
+        --drop-pick-retries) SM_EXTRA+=(--drop-pick-retries "${1:?--drop-pick-retries needs a count}"); shift ;;
+        --drop-offset-x|--drop-offset-y)
+            v="${1:?$arg needs metres}"; shift
+            [[ "$v" =~ ^[+-]?([0-9]+\.?[0-9]*|\.[0-9]+)$ ]] \
+                || { echo "$arg must be a number in metres, got '$v'" >&2; exit 2; }
+            SM_EXTRA+=("$arg" "$v") ;;
         --no-rfid)       USE_RFID=0; SM_EXTRA+=(--no-rfid) ;;
         --no-inventory)  INVENTORY_WINDOW=0 ;;
         --no-unlock)     UNLOCK=0 ;;
@@ -172,7 +199,7 @@ while [ $# -gt 0 ]; do
         --checkpoint)    SUCTION_CKPT="${1:?--checkpoint needs a run tag or a path}"; shift ;;
         --checkpoint=*)  SUCTION_CKPT="${arg#*=}" ;;
         --fresh)         FRESH=1 ;;
-        -h|--help) sed -n '2,74p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,103p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -194,11 +221,14 @@ planner_resolve || exit 2
 # Run logs live in logging/demo/; the STACK is SHARED with run_pickup-only.sh (same
 # stack dir), so either launcher reuses it and stop_all.sh stops it.
 run_log_paths demo
+USE_ORBBEC="${ORIO_ORBBEC:-$DROP_RECOVERY}"
+[ "$USE_ORBBEC" = 1 ] || { [ "$DROP_RECOVERY" -eq 1 ] && SM_EXTRA+=(--no-drop-recovery); }
+SM_EXTRA+=(--drop-dir "/home/ros_ws/logging/demo/$RUN_STAMP.drops")
 # The zone polling (every 0.5 s while both arms wait) is saved to the log but not shown:
 # the dashboard already shows the zone states. Terminal text in pure white, brighter than
 # the terminal's default grey.
 LOG_FILTER_COLOR="38;5;231"
-log_filter_start '\[FetchInput\]|\[DropToZone\]|\[RetrieveFromZone\]|\[PlaceOutput\]|\[GetLabel\]|\[ApplyLabel\]|\[TaskSelector\]|\[ZoneManager\]|\[RFID\]|\[ORIO\]|Recovery\]|\[Pause\]|\[Stop\]|\[Dashboard\]|\[desk\]' 0 \
+log_filter_start '\[FetchInput\]|\[DropToZone\]|\[DropRecovery\]|\[RetrieveFromZone\]|\[PlaceOutput\]|\[GetLabel\]|\[ApplyLabel\]|\[TaskSelector\]|\[ZoneManager\]|\[RFID\]|\[ORIO\]|Recovery\]|\[Pause\]|\[Stop\]|\[Dashboard\]|\[desk\]' 0 \
     '\[ApplyLabel\] (Entering state \(zones|No zone needs label)|\[TaskSelector\] (Evaluating zone states|. wait \(no actionable zones\))'
 
 STACK_SERVICES=(roscore control_pc_fi control_pc_ros planner zed ffs label_seg xtion orbbec perception rfid)
@@ -223,6 +253,7 @@ cleanup() {
         [ "$_n_aff" -gt 0 ] && log "affordance panels ($_n_aff): $AFFORDANCE_DIR"
     fi
     [ -s "${VACUUM_LOG:-}" ] && log "raw vacuum readings: $VACUUM_LOG"
+    [ -d "$LOG_DIR/$RUN_STAMP.drops" ] && log "lost-item looks (Orbbec): $LOG_DIR/$RUN_STAMP.drops"
     log "the stack (cameras, Fast-FoundationStereo, planner, perception, both control PCs, RFID)"
     log "is still running; the next run reuses it. To stop everything: bash stop_all.sh"
     sync; sleep 0.2
@@ -236,7 +267,7 @@ follow "$PLANNER" planner
 [ "$USE_ZED" -eq 1 ] && follow ffs ffs
 [ "$USE_ZED" -eq 1 ] && follow label_seg label_seg
 follow cameras xtion
-[ "${ORIO_ORBBEC:-0}" = 1 ] && follow cameras orbbec
+[ "$USE_ORBBEC" = 1 ] && follow cameras orbbec
 follow perception perception
 [ "$USE_RFID" -eq 1 ] && follow rfid rfid
 
@@ -305,8 +336,12 @@ elif ! zed_bringup NONE; then
     exit 1
 fi
 xtion_bringup || exit 1
-# The Orbbec (third camera) is opt-in: ORIO_ORBBEC=1. Nothing in the sequence uses it yet.
-[ "${ORIO_ORBBEC:-0}" = 1 ] && { orbbec_bringup || exit 1; }
+# The Orbbec (third camera, over the table) finds lost items. Not fatal: without it the
+# sequence runs as before, a lost item opening the recovery window.
+if [ "$USE_ORBBEC" = 1 ] && ! orbbec_bringup; then
+    log "NOTE: no Orbbec, so no lost-item recovery this run (a lost item opens the recovery window)."
+    [ "$DROP_RECOVERY" -eq 1 ] && SM_EXTRA+=(--no-drop-recovery)
+fi
 
 # Fast-FoundationStereo (label depth from the ZED pair: /ffs/compute). Started here and
 # waited for after perception, so the two load their models together.

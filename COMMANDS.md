@@ -48,7 +48,7 @@ bash run_pickup-only.sh
 | `--no-logging` | Do not record this run. |
 | `--live` | Also show the recording in an open `rerun` viewer. |
 | `--fresh` | Stop everything first and start from scratch. |
-| `ORIO_ORBBEC=1` (set before the command) | Also start the Orbbec, the third camera (`docs/ORBBEC.md`). Nothing uses it yet. |
+| `ORIO_ORBBEC=1` (set before the command) | Also start the Orbbec, the third camera (`docs/ORBBEC.md`). |
 | `-h`, `--help` | Show help and exit. |
 
 **Examples:**
@@ -56,6 +56,48 @@ bash run_pickup-only.sh
 ```bash
 bash run_pickup-only.sh --vacuum --auto --straight-down
 bash run_pickup-only.sh --vacuum --offset-y -0.015   # cup lands 1.5 cm too high
+```
+
+---
+
+## `run_orbbec_pick.sh`
+
+Picks items off the table under the Orbbec camera and drops them in the output box. No grasp
+model: it compares the table with a picture of it empty and picks the middle of whatever is
+new. A first step towards picking up items the arm dropped.
+
+- The first run asks you to clear the table and takes the empty picture. It is reused after
+  that; take a new one with `--new-reference` if the light or the camera changed.
+- With nothing on the table it asks you to put an item down (`n` retakes the empty picture).
+- Each scan saves a picture of what it found to `logging/orbbec_pick/<timestamp>.scans/`.
+- Ctrl-C stops picking; the camera and robot connection keep running. `bash stop_all.sh` stops everything.
+
+**Base command:**
+
+```bash
+bash run_orbbec_pick.sh
+```
+
+| Option | Description |
+| --- | --- |
+| `--vacuum` | Turn on real suction. |
+| `--no-vacuum` | No suction; test run only (default). |
+| `--confirm` | Ask before each pick: Enter to pick, `r` to look again (default). |
+| `--auto` | Pick without asking, and keep watching an empty table instead of asking. |
+| `--once` | Stop after one pick. |
+| `--new-reference` | Take a new picture of the empty table first. |
+| `--offset-x M`, `--offset-y M` | Move every pick by this many metres. |
+| `--z-offset M` | Raise (or, negative, lower) every pick by this many metres. |
+| `--no-logging` | Do not record this run. |
+| `--fresh` | Stop everything first and start from scratch. |
+| `-- ...` | Pass the rest to `orbbec_pick.py`, e.g. `-- --min-area 400` (see its `--help`). |
+| `-h`, `--help` | Show help and exit. |
+
+**Examples:**
+
+```bash
+bash run_orbbec_pick.sh --new-reference          # first time
+bash run_orbbec_pick.sh --vacuum --once
 ```
 
 ---
@@ -86,6 +128,13 @@ Each run saves a log to `logging/demo/<timestamp>.log`.
   arm keeps going. It shows what went wrong, the suction, arm and zones now with buttons to
   change them, and the steps the arm can continue from (one marked RECOMMENDED). Without
   the dashboard (`--no-dashboard`, or it was closed) a separate recovery window opens.
+- If arm 1 drops an item on the way to a label zone or the output box, both arms go home
+  and the Orbbec camera looks for it on the table. Arm 1 picks it up and carries on where it
+  was going. If it is not on the table, the label zones are checked; an item from the bin
+  that is in neither is taken to be back in the bin. If none of that works, the recovery
+  panel opens. The search compares the table with the saved picture of it empty
+  (`logging/orbbec_pick/reference/`). Each search saves a picture to
+  `logging/demo/<timestamp>.drops/`.
 - When the bin is empty, arm 1's card says so and arm 1 only takes labelled items to the
   output. Refill the bin, then click **ITEMS ADDED** on the dashboard's input bin: the item
   window opens, and arm 1 starts picking once you confirm the item and expiry.
@@ -127,6 +176,10 @@ bash run_full_demo.sh
 | `--pnp-release-s S` | How long arm 1 waits with its cup off when it drops an item, before moving away (default 0.4). Arm 2 is not affected. |
 | `--ik-alternatives N` | If the arm cannot safely reach the planned grasp, try the next best grasp, up to N times (default 4; 0 = give up at once). |
 | `--pick-retries N` | If a pick misses, try a new grasp up to N times before asking you on the dashboard (default 2; 0 = ask at once). |
+| `--no-drop-recovery` | Do not look for a dropped item; ask you on the dashboard instead. The Orbbec is not started. |
+| `--drop-new-reference` | Take a new picture of the empty table at the start (both arms home; clear the table first). |
+| `--drop-pick-retries N` | If picking up a dropped item misses, look and try again up to N times (default 1). |
+| `--drop-offset-x M`, `--drop-offset-y M` | Move every pick of a dropped item by this many metres. |
 | `--pnp-vacuum-min N` | Raw vacuum reading that counts as holding an item (default 800). Open air reads about 600, a good seal over 1000. |
 | `--skip-item-setup` | Skip the item window; use `test_item`, expiring in 7 days. |
 | `--straight-down` | Always move straight down to the item. |
@@ -149,7 +202,7 @@ bash run_full_demo.sh
 | `--no-logging` | Do not record this run. |
 | `--live` | Also show the recording in an open `rerun` viewer. |
 | `--fresh` | Stop everything first and start from scratch. |
-| `ORIO_ORBBEC=1` (set before the command) | Also start the Orbbec, the third camera (`docs/ORBBEC.md`). Nothing uses it yet. |
+| `ORIO_ORBBEC=0` (set before the command) | Do not start the Orbbec (no dropped-item search). |
 | `-h`, `--help` | Show help and exit. |
 
 **Examples:**

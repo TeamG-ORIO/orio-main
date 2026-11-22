@@ -18,6 +18,11 @@ at start — with the pick path upgraded to everything dexnet_pnp.py learned:
                    INTERVENE → FETCH_INPUT) picks again
     missed picks : cup came out empty → cup off, home, new grasp; after
                    --pick-retries in a row the recovery window opens
+    lost items   : the cup lets go of an item on the way to a zone or the output
+                   → both arms home, the Orbbec looks for it on the table (against
+                   the saved empty-table picture) and arm 1 picks it at
+                   its centroid and carries on where it was going (RecoverDrop);
+                   not on the table: a label zone (ZED look) or the input bin
     confirmation : --confirm = per-pick Enter / 'r' regenerate / 'q' abort
     motions      : hard-timeout _move() wrapper — a dead control PC raises a
                    clear error instead of hanging frankapy forever
@@ -84,6 +89,17 @@ try:
     from orio_core.events import TOPIC as EVENTS_TOPIC, EventSink
 except ImportError:  # orio_core not on path: run events disabled
     EVENTS_TOPIC, EventSink = None, None
+
+# The Orbbec over the table, for finding a dropped item (RecoverDrop). Optional: without it
+# a lost item opens the recovery window as before.
+try:
+    from orbbec_detect import TableDetector
+    from orbbec_frames import DEFAULT_REF_DIR, OrbbecFrames, load_reference, save_reference
+    _ORBBEC_IMPORT_ERROR = None
+except ImportError as _exc:  # noqa: F841
+    TableDetector = None
+    DEFAULT_REF_DIR = None
+    _ORBBEC_IMPORT_ERROR = str(_exc)
 
 
 # ── Constants ──────────────────────────────────────────────────────────────────
@@ -226,6 +242,30 @@ LABEL_MAX_BASE_TURN = 2.0
 # 30 deg the other way would do.
 LABEL_TOOL_FLIP = np.diag([-1.0, -1.0, 1.0])
 
+# ── LOST ITEMS (RecoverDrop) ───────────────────────────────────────────────────────
+# When the pick cup loses its item between the bin and a zone, or a zone and the output,
+# both arms go home and the Orbbec compares the table with the saved empty-table picture
+# (logging/orbbec_pick/reference/, taken with the arms home; a new one only with
+# --drop-new-reference or when none is saved). Only items whose centroid lands in this region of
+# arm 1's frame are picked: the table the arm reaches straight down, minus the input bin
+# side (y < -0.10, the bin's PICK_BOUNDS) and the label zones (DROP_ZONE_KEEPOUT_M round
+# each taught zone position, the same radius RetrieveFromZone accepts a pick point in).
+# r_min: the flat-arm pick (compute_flat_pick_joints, unchanged) finds no straight-down pose
+# at the table closer than 0.34 m to arm 1's base, in any direction (20261121, after a packet
+# at 0.29 m was refused). An item with its centroid outside the region but at least a
+# quarter of it inside is picked at the centroid of that part (orbbec_detect.py); with more
+# than three quarters outside it is beyond the recovery zone and the panel opens.
+DROP_PICK_BOUNDS = dict(x_min=0.05, x_max=0.75, y_min=-0.10, y_max=0.50, r_min=0.35, r_max=0.78)
+DROP_ZONE_KEEPOUT_M = ZONE_PICK_MAX_OFFSET
+DROP_SETTLE_S = 1.0          # s at home before a picture: the hose stops swinging
+DROP_SCAN_FRAMES = 5         # frames averaged per look
+DROP_REF_FRAMES = 15         # frames averaged for the empty-table picture
+DROP_ARM2_WAIT_S = 60.0      # s arm 1 waits for arm 2 to reach a pause point
+DEFAULT_DROP_PICK_RETRIES = 1
+# The dashboard's GRASP PLAN panel shows the newest picture here (orio_dashboard.py
+# GRASP_DIR); each look for a lost item puts its picture there too, as drop_*.png.
+DROP_PANEL_DIR = '/home/ros_ws/logging/demo/current.affordance'
+
 # ──────────────────────────────────────────────────────────────────────────────────
 
 def _tilt_deg(rot):
@@ -367,6 +407,21 @@ _gui_lock = Lock()
 # PAUSE (dashboard) & LIVE STATUS
 # ==============================================================================
 
+class ItemDropped(RuntimeError):
+    """The pick cup lost its item while carrying it (a vacuum check failed on the way to a
+    zone or the output). RecoverDrop looks for it when the Orbbec is up."""
+
+
+# What arm 1 was doing when it lost an item (set with ItemDropped, read by RecoverDrop):
+# state = the state it was in, zone = the zone it came from (RETRIEVE), n_before = that
+# zone's item count when it was labelled, depth = the item's height.
+_drop = {}
+
+# Set while arm 1 recovers a lost item: arm 2 stops at its next pause point (gate), arm 1
+# moves it home for the Orbbec's picture and back to where it stopped, then clears this.
+arm2_hold = threading.Event()
+
+
 class InterventionRequested(Exception):
     """Raised at an arm's next pause point after the dashboard's INTERVENE: the state
     ends there and the arm's recovery window opens, as after an error."""
@@ -464,6 +519,20 @@ class PauseControl:
             return False
         if raise_on_stop and _take_intervention(arm):
             raise InterventionRequested("Operator asked to intervene (dashboard)")
+        if arm == 'arm2' and arm2_hold.is_set():
+            # Arm 1 is recovering a lost item and moves this arm home and back meanwhile.
+            self.held[arm] = True
+            log.info("[Pause] ARM2 waiting while arm 1 recovers a lost item")
+            try:
+                while arm2_hold.is_set():
+                    if _stopping() or shutdown_event.is_set() or rospy.is_shutdown():
+                        if raise_on_stop:
+                            raise KeyboardInterrupt
+                        return True
+                    time.sleep(0.1)
+            finally:
+                self.held[arm] = False
+            log.info("[Pause] ARM2 resuming after the lost-item recovery")
         if self._running.is_set():
             return False
         self.held[arm] = True
@@ -2417,6 +2486,12 @@ def _safe_execute(state_name, fn, userdata):
             return 'failed'
         if isinstance(exc, KeyboardInterrupt):
             raise
+        if isinstance(exc, ItemDropped) and drop_finder is not None:
+            log.error("[%s] Lost the item: %s — looking for it (Orbbec)", state_name, exc)
+            events.emit('error', state_name, msg=str(exc), lost_item=True, ok=False)
+            userdata.recovery_failed_state = state_name
+            userdata.recovery_error_msg = str(exc)
+            return 'item_lost'
         if isinstance(exc, InterventionRequested):
             log.warning("[%s] operator intervention: opening the recovery window", state_name)
             events.emit('operator', 'intervene', state=state_name)
@@ -2426,6 +2501,17 @@ def _safe_execute(state_name, fn, userdata):
         userdata.recovery_failed_state = state_name
         userdata.recovery_error_msg = str(exc)
         return 'failed'
+
+
+def _assert_carrying(state, zone=None, n_before=0, depth=0.0):
+    """The pick cup's check that it still holds the item it carries. A failure raises
+    ItemDropped, with what arm 1 was doing recorded in _drop for RecoverDrop."""
+    try:
+        hardware.assert_vacuum('pnp', True)
+    except RuntimeError as exc:
+        _drop.clear()
+        _drop.update(state=state, zone=zone, n_before=int(n_before or 0), depth=float(depth))
+        raise ItemDropped(str(exc))
 
 
 class HumanRecoveryArm1(smach.State):
@@ -2792,7 +2878,7 @@ class FetchInput(smach.State):
 
 class DropToZone(smach.State):
     def __init__(self):
-        smach.State.__init__(self, outcomes=['dropped', 'wait', 'failed'],
+        smach.State.__init__(self, outcomes=['dropped', 'wait', 'failed', 'item_lost'],
                              input_keys=['item_depth'],
                              output_keys=['recovery_failed_state', 'recovery_error_msg'])
 
@@ -2828,7 +2914,7 @@ class DropToZone(smach.State):
                 log.info("[DropToZone] place_joints for LABEL_ZONE_1: %s", np.round(place_joints, 4))
                 hardware._move('arm1', arm1.goto_joints, int_joints, duration=3, desc="transit L1_INTER")
                 hardware._move('arm1', arm1.goto_joints, place_joints, duration=3, desc="place in zone A")
-                hardware.assert_vacuum('pnp', True)
+                _assert_carrying('DROP_TO_ZONE', depth=userdata.item_depth)
                 call_trigger_service('/orio/pnp_cup/off')
                 rospy.sleep(pnp_release_s)
 
@@ -2842,7 +2928,7 @@ class DropToZone(smach.State):
                 hardware._move('arm1', arm1.goto_joints, int1_joints, duration=2, desc="transit L1_INTER")
                 hardware._move('arm1', arm1.goto_joints, int2_joints, duration=2, desc="transit L2_INTER")
                 hardware._move('arm1', arm1.goto_joints, place_joints, duration=3, desc="place in zone B")
-                hardware.assert_vacuum('pnp', True)
+                _assert_carrying('DROP_TO_ZONE', depth=userdata.item_depth)
                 call_trigger_service('/orio/pnp_cup/off')
                 rospy.sleep(pnp_release_s)
                 hardware._move('arm1', arm1.reset_joints, duration=2, desc="reset after drop B",
@@ -2882,7 +2968,7 @@ class RetrieveFromZone(smach.State):
     the label was placed) is logged but never acted on."""
 
     def __init__(self):
-        smach.State.__init__(self, outcomes=['picked', 'no_items', 'failed'],
+        smach.State.__init__(self, outcomes=['picked', 'no_items', 'failed', 'item_lost'],
                              output_keys=['retrieved_depth', 'retrieved_zone',
                                           'recovery_failed_state', 'recovery_error_msg'])
 
@@ -2917,7 +3003,8 @@ class RetrieveFromZone(smach.State):
                     pos=list(top), offset_m=off)
         return (top[0], top[1]), top[2]
 
-    def _after_pick(self, zone, n_before):
+    @staticmethod
+    def _after_pick(zone, n_before):
         """Scan the zone arm 1 just picked from and set its state from that look alone:
         an item seen goes back to be labelled, none leaves the zone EMPTY. n_before (the
         count when the label was placed) is only logged."""
@@ -3009,7 +3096,7 @@ class RetrieveFromZone(smach.State):
                            pausable=False)
             hardware._move('arm1', arm1.goto_joints, int_joints, duration=2, desc="transit from zone")
 
-            hardware.assert_vacuum('pnp', True)
+            _assert_carrying('RETRIEVE', zone=target_zone, n_before=n_before, depth=carried)
         except Exception:
             with manager.lock:
                 manager.busy[target_zone] = False
@@ -3027,7 +3114,7 @@ class RetrieveFromZone(smach.State):
 
 class PlaceOutput(smach.State):
     def __init__(self):
-        smach.State.__init__(self, outcomes=['succeeded', 'failed'],
+        smach.State.__init__(self, outcomes=['succeeded', 'failed', 'item_lost'],
                              input_keys=['retrieved_depth', 'retrieved_zone'],
                              output_keys=['recovery_failed_state', 'recovery_error_msg'])
 
@@ -3046,10 +3133,12 @@ class PlaceOutput(smach.State):
 
         arm1 = hardware.pick_and_place_arm
         arm_status.set('arm1', target='output')
-        if userdata.retrieved_zone == 'A':
+        # From zone B arm 1 is at L2_INTER already; from zone A, or from an item picked up
+        # off the table (RecoverDrop: retrieved_zone 'TABLE'), it goes through it.
+        if userdata.retrieved_zone != 'B':
             hardware._move('arm1', arm1.goto_joints, int_joints, duration=3, desc="transit L2_INTER")
         hardware._move('arm1', arm1.goto_joints, drop_joints, duration=3, desc="goto output")
-        hardware.assert_vacuum('pnp', True)
+        _assert_carrying('PLACE_OUTPUT', zone=userdata.retrieved_zone, depth=userdata.retrieved_depth)
         call_trigger_service('/orio/pnp_cup/off')
         rospy.sleep(pnp_release_s)
 
@@ -3066,6 +3155,350 @@ class PlaceOutput(smach.State):
 
     def execute(self, userdata):
         return _safe_execute('PLACE_OUTPUT', self._run, userdata)
+
+
+class DropFinder:
+    """The Orbbec over the table, and where a lost item lies: compared with a picture of
+    the table taken with both arms home and no stray items (orbbec_detect.py)."""
+
+    def __init__(self, ref_dir, fresh, out_dir):
+        if TableDetector is None:
+            raise RuntimeError("cannot import the Orbbec code: %s" % _ORBBEC_IMPORT_ERROR)
+        self.ref_dir = ref_dir
+        self.out_dir = out_dir
+        self.n = 0
+        self.cam = OrbbecFrames()
+        self.cam.grab(1, timeout=20.0)   # raises when the Orbbec is not publishing
+        if not self.cam.registered():
+            log.warning("[DropRecovery] Orbbec depth is in %s, not the colour frame "
+                        "(depth_registration off?): pick points will be off", self.cam.depth_frame)
+        with open(TARGET_POSES_FILE) as f:
+            poses = json.load(f)
+        self.keepouts = [("label zone %s" % z, poses[ZONE_TAG[z]]["translation"][0],
+                          poses[ZONE_TAG[z]]["translation"][1], DROP_ZONE_KEEPOUT_M)
+                         for z in ('A', 'B')]
+        ref = None if fresh else load_reference(ref_dir)
+        if ref is None:
+            self.take_reference()
+        else:
+            self._detector(ref[0], ref[1])
+            log.info("[DropRecovery] Using the saved empty-table picture from %s (%s)",
+                     ref_dir, ref[2].get("taken", "time unknown"))
+
+    def _detector(self, color, depth):
+        self.detector = TableDetector(color, depth, bounds=DROP_PICK_BOUNDS,
+                                      keepouts=self.keepouts)
+
+    def take_reference(self):
+        """The empty-table picture. Both arms must be home and the table clear of stray items."""
+        rospy.sleep(DROP_SETTLE_S)
+        color, depth = self.cam.grab(DROP_REF_FRAMES)
+        save_reference(self.ref_dir, color, depth, frames=DROP_REF_FRAMES, by="full_sequence.py")
+        self._detector(color, depth)
+        log.info("[DropRecovery] Empty-table picture taken (both arms home; table at z %.4f m): %s",
+                 self.detector.table_z, self.ref_dir)
+        events.emit('operator', 'drop_reference', table_z=self.detector.table_z)
+
+    def look(self):
+        """One look at the table (arms home). The detection dict, with its picture saved."""
+        rospy.sleep(DROP_SETTLE_S)
+        color, depth = self.cam.grab(DROP_SCAN_FRAMES)
+        det = self.detector.detect(color, depth)
+        self.n += 1
+        try:
+            import cv2
+            os.makedirs(self.out_dir, exist_ok=True)
+            base = os.path.join(self.out_dir, "look_%03d" % self.n)
+            cv2.imwrite(base + ".png", self.detector.draw(det))
+            np.save(base + "_color.npy", color)
+            np.save(base + "_depth.npy", depth)
+            det["image"] = base + ".png"
+        except Exception as exc:  # noqa: BLE001 — a picture must never stop the recovery
+            log.warning("[DropRecovery] could not save the picture: %s", exc)
+        self._to_dashboard(det)
+        return det
+
+    def _to_dashboard(self, det):
+        """The look in the dashboard's GRASP PLAN panel: the reachable zone, the item and
+        the grasp. Its red bar (the grasp verdict) says when the item cannot be picked."""
+        if not os.path.isdir(DROP_PANEL_DIR):
+            return   # grasp panels off (--no-affordance / --no-logging)
+        try:
+            import cv2
+            name = "drop_%s_%03d.png" % (time.strftime("%H%M%S"), self.n)
+            tmp = os.path.join(DROP_PANEL_DIR, "." + name)   # the dashboard skips it until renamed
+            cv2.imwrite(tmp, self.detector.draw_view(det), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+            os.replace(tmp, os.path.join(DROP_PANEL_DIR, name))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[DropRecovery] could not show the look on the dashboard: %s", exc)
+            return
+        if det.get("beyond"):
+            _grasp_verdict(False, "lost item beyond the reachable zone (%.0f%% outside)"
+                           % (100 * (1 - det.get("inside", 0))))
+        elif not det.get("ok"):
+            _grasp_verdict(False, "lost item not found on the table")
+        else:
+            _grasp_verdict(True, "lost item found")
+
+
+drop_finder = None   # a DropFinder when the Orbbec is up (main()); None = no lost-item recovery
+
+
+class RecoverDrop(smach.State):
+    """Arm 1 lost the item it carried (ItemDropped in DROP_TO_ZONE, RETRIEVE or
+    PLACE_OUTPUT). Cup off, both arms home (arm 2 stops at its next pause point and is
+    moved home and later back to where it stopped), and the Orbbec looks at the table:
+
+    - on the table (the pick region, outside the label zones): arm 1 picks it at its
+      centroid, straight down, goes home with it and carries on where it was going:
+      DROP_TO_ZONE, or PLACE_OUTPUT for an item already labelled;
+    - otherwise the label zones are looked at (ZED): an item from the bin that fell into
+      an empty zone is labelled there; a labelled item that fell back into its zone is
+      picked from it again (RETRIEVE);
+    - otherwise an item from the bin is taken to be back in the input bin (picked again
+      from there); a labelled one opens the recovery window (it may be in the output box).
+
+    A pick off the table that comes up empty is tried again --drop-pick-retries times.
+    Anything that fails opens the recovery window as for the state that lost the item."""
+
+    def __init__(self):
+        smach.State.__init__(self, outcomes=['drop_to_zone', 'place_output', 'rescan', 'failed'],
+                             input_keys=['recovery_failed_state', 'recovery_error_msg'],
+                             output_keys=['item_depth', 'retrieved_depth', 'retrieved_zone',
+                                          'recovery_failed_state', 'recovery_error_msg'])
+
+    # ── arm 2 out of the picture ──────────────────────────────────────────────
+    def _park_arm2(self):
+        """Stop arm 2 at its next pause point and send it home. Returns the joints to send
+        it back to, or None when it was not moved (it is in its recovery window, or its
+        machine has ended)."""
+        arm2_hold.set()
+        deadline = time.time() + DROP_ARM2_WAIT_S
+        arm_status.set('arm1', activity="Lost the item: waiting for arm 2 to stop")
+        while not pause_ctl.held['arm2']:
+            if recovery_event_arm2.is_set():
+                log.warning("[DropRecovery] arm 2 is in its recovery window: not moving it "
+                            "(the Orbbec's picture may show it)")
+                return None
+            if _active_state(_machines.get('arm2')) is None:
+                return None
+            if _stopping():
+                raise KeyboardInterrupt
+            if time.time() > deadline:
+                raise RuntimeError("arm 2 did not reach a pause point within %.0f s"
+                                   % DROP_ARM2_WAIT_S)
+            rospy.sleep(0.1)
+        arm2 = hardware.label_arm
+        q = np.asarray(arm2.get_joints(), dtype=float)
+        if np.max(np.abs(q - HOME_JOINTS)) < 0.02:
+            return None   # already home
+        log.info("[DropRecovery] arm 2 going home (it comes back here afterwards)")
+        hardware._move('arm2', arm2.reset_joints, duration=5,
+                       desc="go home (arm 1 is looking for a lost item)", pausable=False)
+        return q
+
+    def _unpark_arm2(self, q):
+        try:
+            if q is not None and not _stopping():
+                log.info("[DropRecovery] arm 2 going back to where it stopped")
+                hardware._move('arm2', hardware.label_arm.goto_joints, list(q), duration=5,
+                               desc="back to where it stopped", pausable=False)
+        finally:
+            arm2_hold.clear()
+
+    # ── the pick off the table ────────────────────────────────────────────────
+    def _pick(self, det):
+        """Pick the item at det's centroid. True if the cup holds it (arm 1 at pre-pick)."""
+        arm1 = hardware.pick_and_place_arm
+        pos = np.asarray(det['grasp'], dtype=float) + [opts.drop_offset_x, opts.drop_offset_y, 0.0]
+        task = pos + PICK_PUSH_DISTANCE * VERTICAL_ORI[:, 2]   # a firmer seal, as in the bin
+        if det.get('shifted_m'):
+            log.info("[DropRecovery] item on the table: %d px, ~%.0f mm tall, %.0f%% of it in "
+                     "the pick zone; its centroid is outside, so picking the centroid of the "
+                     "part inside, %.0f mm from it, at (%.3f, %.3f, %.3f), straight down "
+                     "(picture: %s)", det['area'],
+                     1000 * det['item_height'], 100 * det['inside'], 1000 * det['shifted_m'],
+                     pos[0], pos[1], pos[2], det.get('image'))
+        else:
+            log.info("[DropRecovery] item on the table: %d px, ~%.0f mm tall; picking at its "
+                     "centroid (%.3f, %.3f, %.3f), straight down (picture: %s)", det['area'],
+                     1000 * det['item_height'], pos[0], pos[1], pos[2], det.get('image'))
+        if opts.flat_pick:
+            joints = hardware.compute_flat_pick_joints(list(task))
+            if joints is None:
+                _grasp_verdict(False, "no safe arm pose for the lost item")
+                raise RuntimeError("no safe arm pose to pick the item at (%.3f, %.3f)"
+                                   % (pos[0], pos[1]))
+        else:
+            joints = hardware.compute_pick_joints(list(task))
+        pre, final = joints
+        events.emit('drop', 'pick', pos=pos.tolist(), area=det['area'], pixel=list(det['grasp_px']))
+        arm_status.set('arm1', activity="Picking up the lost item", target='table')
+        hardware._move('arm1', arm1.goto_joints, pre, duration=3, desc="pre-pick lost item")
+        hardware._move('arm1', arm1.goto_joints, final, duration=2, desc="descend to lost item",
+                       pausable=False)
+        call_trigger_service('/orio/pnp_cup/on')
+        rospy.sleep(1.0)
+        hardware._move('arm1', arm1.goto_joints, pre, duration=2, desc="lift lost item",
+                       pausable=False)
+        try:
+            hardware.assert_vacuum('pnp', True)
+        except RuntimeError as exc:
+            log.warning("[DropRecovery] the cup came up empty: %s", exc)
+            _grasp_verdict(False, "the cup came up empty on the lost item")
+            call_trigger_service('/orio/pnp_cup/off')
+            return False
+        hardware.current_fetch_depth = float(pos[2])
+        return True
+
+    # ── not on the table ──────────────────────────────────────────────────────
+    def _in_zones(self, origin, zone, n_before):
+        """The label zones' share of the search. Returns an outcome, or None if the item is
+        not in a zone either."""
+        if opts.no_zone_rescan:
+            return None
+        arm_status.set('arm1', activity="Lost item: looking in the label zones (ZED)")
+        scan = hardware.scan_zones()
+        zones = (scan or {}).get('zones') or {}
+        if not zones:
+            log.warning("[DropRecovery] could not look at the label zones")
+            return None
+        counts = {z: int((zones.get(str(ZONE_NUMBER[z])) or {}).get('n_items') or 0) for z in 'AB'}
+        log.info("[DropRecovery] label zones now hold A=%d B=%d item(s)", counts['A'], counts['B'])
+        if origin == 'RETRIEVE':
+            if zone in counts and counts[zone] >= max(n_before, 1):
+                entry = zones[str(ZONE_NUMBER[zone])]
+                top = (entry.get('top') or {}).get('world')
+                with manager.lock:
+                    manager.top_pick[zone] = hardware.label_to_arm1(top) if top else None
+                    manager.n_items[zone] = counts[zone]
+                    manager.leftover[zone] = False
+                    manager.busy[zone] = False
+                    manager.set_state(zone, 'READY_FOR_PICKUP')
+                log.warning("[DropRecovery] the labelled item is back in zone %s: picking it "
+                            "from there again", zone)
+                events.emit('drop', 'found', where='zone %s' % zone, origin=origin)
+                return 'rescan'
+            return None
+        # From the bin: it counts as in a zone when a zone that was empty now holds one.
+        with manager.lock:
+            for z in ('A', 'B'):
+                if manager.states[z] == 'EMPTY' and not manager.busy[z] and counts[z] >= 1:
+                    manager.reset_items(z)
+                    manager.leftover[z] = True      # arm 1 did not place it: label where it lies
+                    manager.items[z] = _held_item or (_item_name, _item_expiry)
+                    manager.depths[z] = float(_drop.get('depth') or 0.0)
+                    manager.measured_z[z] = None
+                    manager.set_state(z, 'NEEDS_LABEL')
+                    log.warning("[DropRecovery] the item fell into zone %s: it is labelled there", z)
+                    events.emit('drop', 'found', where='zone %s' % z, origin=origin)
+                    run_stats.dropped(z)
+                    return 'rescan'
+        return None
+
+    def _search(self, userdata, origin, zone, n_before):
+        """Look, pick, decide. Returns the outcome; raises when it has to stop for help."""
+        global _held_item
+        for attempt in range(opts.drop_pick_retries + 1):
+            arm_status.set('arm1', activity="Lost item: looking for it on the table (Orbbec)",
+                           target=None)
+            det = drop_finder.look()
+            log.info("[DropRecovery] Orbbec: %s (picture: %s)", det['reason'], det.get('image'))
+            if not det['ok']:
+                if det.get('changed_frac', 0) > drop_finder.detector.stale_frac:
+                    raise RuntimeError("the Orbbec's empty-table picture no longer matches the "
+                                       "table (%s)" % det['reason'])
+                if det.get('beyond'):
+                    it = det
+                    events.emit('drop', 'beyond_zone', origin=origin, pos=it['grasp'],
+                                inside=it['inside'], ok=False)
+                    raise RuntimeError(
+                        "the dropped item was beyond the recovery zone: it lies at (%.3f, %.3f) "
+                        "with %.0f%% of it outside the area arm 1 can pick from (more than "
+                        "three quarters). Move it by hand (picture: %s)" % (it['grasp'][0], it['grasp'][1],
+                        100 * (1 - it['inside']), det.get('image')))
+                break
+            if self._pick(det):
+                hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=3,
+                               desc="home with the recovered item", pausable=False)
+                events.emit('drop', 'recovered', origin=origin, attempt=attempt + 1, ok=True)
+                depth = float(det['grasp'][2])
+                if origin == 'DROP_TO_ZONE':
+                    userdata.item_depth = depth
+                    log.info("[DropRecovery] Recovered the item: taking it to a label zone")
+                    return 'drop_to_zone'
+                if origin == 'RETRIEVE':
+                    RetrieveFromZone._after_pick(zone, n_before)   # it left the zone
+                userdata.retrieved_depth = depth
+                userdata.retrieved_zone = 'TABLE'
+                log.info("[DropRecovery] Recovered the item: taking it to the output")
+                return 'place_output'
+            if attempt < opts.drop_pick_retries:
+                log.warning("[DropRecovery] missed it: home, look again (%d/%d)",
+                            attempt + 1, opts.drop_pick_retries)
+                hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=3,
+                               desc="home to look again", pausable=False)
+        else:
+            hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=3,
+                           desc="home after missing the lost item", pausable=False)
+            raise RuntimeError("could not pick the item up off the table (%d tries)"
+                               % (opts.drop_pick_retries + 1))
+
+        out = self._in_zones(origin, zone, n_before)
+        if out is not None:
+            _held_item = None
+            return out
+        if origin == 'DROP_TO_ZONE':
+            log.warning("[DropRecovery] the item is not on the table%s: taking it to be back "
+                        "in the input bin, which is picked from again",
+                        "" if opts.no_zone_rescan else " or in a label zone")
+            events.emit('drop', 'found', where='input bin (assumed)', origin=origin)
+            _held_item = None
+            return 'rescan'
+        raise RuntimeError("the item was not found on the table%s%s"
+                           % ("" if opts.no_zone_rescan else " or in a label zone",
+                              "; it may be in the output box" if origin == 'PLACE_OUTPUT' else ""))
+
+    def execute(self, userdata):
+        origin = _drop.get('state') or getattr(userdata, 'recovery_failed_state', 'UNKNOWN')
+        zone, n_before = _drop.get('zone'), int(_drop.get('n_before') or 0)
+        err = getattr(userdata, 'recovery_error_msg', '')
+        log.warning("[DropRecovery] %s lost the item (%s): both arms home, then the Orbbec "
+                    "looks for it", origin, err)
+        events.emit('drop', 'lost', origin=origin, zone=zone, msg=err)
+        call_trigger_service('/orio/pnp_cup/off')
+        fail_state = origin if origin in ARM1_STATES else 'DECIDE_HUB'
+        q2 = None
+        try:
+            try:
+                hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=4,
+                               desc="home to look for the lost item", pausable=False)
+                q2 = self._park_arm2()
+                out = self._search(userdata, origin, zone, n_before)
+            except (Exception, KeyboardInterrupt) as exc:
+                if _stopping():
+                    log.warning("[DropRecovery] stopped")
+                    return 'failed'   # HUMAN_RECOVERY_ARM1 then ends arm 1
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                log.error("[DropRecovery] could not recover the item: %s", exc)
+                events.emit('drop', 'failed', origin=origin, msg=str(exc), ok=False)
+                call_trigger_service('/orio/pnp_cup/off')
+                userdata.recovery_failed_state = fail_state
+                userdata.recovery_error_msg = "%s. Automatic recovery failed: %s" % (err, exc)
+                out = 'failed'
+            try:
+                self._unpark_arm2(q2)
+            except Exception as exc:  # noqa: BLE001 — the operator takes over
+                log.error("[DropRecovery] arm 2 could not go back: %s", exc)
+                userdata.recovery_failed_state = fail_state
+                userdata.recovery_error_msg = "Arm 2 could not go back after the recovery: %s" % exc
+                out = 'failed'
+        finally:
+            arm2_hold.clear()   # never leave arm 2 waiting
+            _drop.clear()
+        arm_status.set('arm1', target=None)
+        return out
 
 
 # ==============================================================================
@@ -3306,6 +3739,25 @@ def _parse_args():
     parser.add_argument('--no-dashboard', action='store_true',
                         help="Do not open the live dashboard window (status + Pause). "
                              "The status topic and pause services stay up.")
+    parser.add_argument('--no-drop-recovery', action='store_true',
+                        help="Do not look for an item the pick cup lost on the way (Orbbec): "
+                             "open the recovery window as before.")
+    parser.add_argument('--drop-new-reference', action='store_true',
+                        help="Take a new empty-table picture at start-up (both arms home, "
+                             "table clear) instead of using the saved one. One is taken "
+                             "anyway when none is saved.")
+    parser.add_argument('--drop-reference-dir', default=DEFAULT_REF_DIR,
+                        help="Where the empty-table picture is kept.")
+    parser.add_argument('--drop-dir', default=None,
+                        help="Where each look for a lost item is saved (default: "
+                             "logging/orbbec_pick/drops_<time>).")
+    parser.add_argument('--drop-pick-retries', type=int, default=DEFAULT_DROP_PICK_RETRIES,
+                        metavar='N', help="A pick off the table that comes up empty is tried "
+                        "again up to N times (default %d)." % DEFAULT_DROP_PICK_RETRIES)
+    parser.add_argument('--drop-offset-x', type=float, default=0.0, metavar='M',
+                        help="X correction (metres, arm 1's frame) added to a pick off the table.")
+    parser.add_argument('--drop-offset-y', type=float, default=0.0, metavar='M',
+                        help="Y correction (metres), as --drop-offset-x.")
     parser.add_argument('--check-only', action='store_true',
                         help="Only check that BOTH robots (franka-interface 1 and 2) are "
                              "ready, then exit 0 if ready / non-zero if not. No motion. "
@@ -3507,7 +3959,7 @@ def _check_only():
 
 def main():
     global hardware, _item_name, _item_expiry, disable_pneumatics, no_label_vacuum_check, no_label_suction, no_pnp_vacuum_test, pnp_pick_raw_min, motion_speed, settle_s, pnp_release_s, opts, console
-    global _run_started
+    global _run_started, drop_finder
     opts = _parse_args()
     rospy.init_node('full_sequence_fsm')
     _delete_param(GRASP_EXCLUDE_PX_PARAM)   # a run that died mid-pick may have left one
@@ -3587,6 +4039,20 @@ def main():
         zero_item_depth=opts.zero_item_depth)
     _install_sigint_handler()   # after the FrankaArms: they install their own
 
+    # Lost-item recovery: the saved empty-table picture, or a new one (--drop-new-reference,
+    # or none saved yet): both arms are home now (RobotHardware), as the picture needs.
+    if opts.no_drop_recovery:
+        log.info("[DropRecovery] OFF (--no-drop-recovery): a lost item opens the recovery window")
+    else:
+        drop_dir = opts.drop_dir or os.path.join(os.path.dirname(opts.drop_reference_dir or "."),
+                                                 time.strftime("drops_%Y%m%d_%H%M%S"))
+        try:
+            drop_finder = DropFinder(opts.drop_reference_dir, opts.drop_new_reference, drop_dir)
+            log.info("[DropRecovery] ON: a lost item is looked for with the Orbbec (looks: %s)",
+                     drop_dir)
+        except Exception as exc:  # noqa: BLE001 — run without it, as before
+            log.warning("[DropRecovery] OFF: %s. A lost item opens the recovery window.", exc)
+
     # Map each ARM1 recovery outcome back to the corresponding state (or finish on shutdown)
     arm1_recovery_transitions = {s: s for s in ARM1_STATES}
     arm1_recovery_transitions['shutdown'] = 'finished'
@@ -3603,13 +4069,22 @@ def main():
                                             'failed':    'HUMAN_RECOVERY_ARM1'})
         smach.StateMachine.add('DROP_TO_ZONE', DropToZone(),
                                transitions={'dropped': 'DECIDE_HUB', 'wait': 'DROP_TO_ZONE',
-                                            'failed':  'HUMAN_RECOVERY_ARM1'})
+                                            'failed':  'HUMAN_RECOVERY_ARM1',
+                                            'item_lost': 'RECOVER_DROP'})
         smach.StateMachine.add('RETRIEVE', RetrieveFromZone(),
                                transitions={'picked': 'PLACE_OUTPUT', 'no_items': 'DECIDE_HUB',
-                                            'failed': 'HUMAN_RECOVERY_ARM1'})
+                                            'failed': 'HUMAN_RECOVERY_ARM1',
+                                            'item_lost': 'RECOVER_DROP'})
         smach.StateMachine.add('PLACE_OUTPUT', PlaceOutput(),
                                transitions={'succeeded': 'DECIDE_HUB',
-                                            'failed':    'HUMAN_RECOVERY_ARM1'})
+                                            'failed':    'HUMAN_RECOVERY_ARM1',
+                                            'item_lost': 'RECOVER_DROP'})
+        # A lost item (above): found and picked up again, it goes on where it was going.
+        smach.StateMachine.add('RECOVER_DROP', RecoverDrop(),
+                               transitions={'drop_to_zone': 'DROP_TO_ZONE',
+                                            'place_output': 'PLACE_OUTPUT',
+                                            'rescan': 'DECIDE_HUB',
+                                            'failed': 'HUMAN_RECOVERY_ARM1'})
         smach.StateMachine.add('HUMAN_RECOVERY_ARM1', HumanRecoveryArm1(),
                                transitions=arm1_recovery_transitions)
 

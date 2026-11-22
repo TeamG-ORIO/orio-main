@@ -43,7 +43,8 @@ TICK_MS = 100      # redraw period
 # Debug images: the newest PNG in each directory (the repo is mounted at /home/ros_ws).
 GRASP_DIR = '/home/ros_ws/logging/demo/current.affordance'
 LABEL_DIR = '/home/ros_ws/logging/demo/current.labels'
-is_grasp_image = lambda name: name.endswith('_camera.png') or name.startswith('afford_')  # suction / DexNet
+is_grasp_image = lambda name: (name.endswith('_camera.png') or name.startswith('afford_')  # suction / DexNet
+                                or (name.startswith('drop_') and name.endswith('.png')))   # a lost item (full_sequence.py)
 is_label_image = lambda name: name.startswith('label_') and name.endswith('.png')
 POLL_S = 1.0       # how often the image directories are checked
 SETTLE_S = 0.5     # an image this new may still be being written
@@ -111,11 +112,50 @@ ZONE_CHOICES = (('EMPTY', 'Empty', SUBTEXT), ('NEEDS_LABEL', 'Needs label', YELL
                 ('READY_FOR_PICKUP', 'Labelled', GREEN))
 
 
-def recovery_hint(arm, error, reason):
+# Where arm 1 should put an item it lost by hand, by the step it lost it in.
+LOST_ITEM_GOES = {
+    'DROP_TO_ZONE': "back in the input bin (it has no label yet)",
+    'RETRIEVE': "in the output box (it is labelled; set its zone to Empty if nothing is left there)",
+    'PLACE_OUTPUT': "in the output box (it is labelled)",
+}
+
+
+def lost_item_hint(error, failed):
+    """Arm 1 dropped the item it was carrying (full_sequence.py RecoverDrop). None if the
+    error is not that."""
+    e = (error or '').lower()
+    if failed not in LOST_ITEM_GOES or 'vacuum failed to pick' not in e:
+        return None
+    put = ("Put it %s by hand, set the zones below if needed, then continue from Choose "
+           "the next task." % LOST_ITEM_GOES[failed])
+    if 'beyond the recovery zone' in e:
+        return ("Arm 1 dropped the item where it cannot reach it: most of it lies outside "
+                "the area arm 1 picks from. " + put)
+    if 'arm pose' in e:
+        return "Arm 1 dropped the item and found it, but cannot reach it safely. " + put
+    if 'could not pick the item up' in e:
+        return ("Arm 1 dropped the item, found it, but the cup did not hold it when it "
+                "tried to pick it up again. " + put)
+    if 'no longer matches' in e:
+        return ("Arm 1 dropped the item, but the Orbbec's picture of the empty table is out "
+                "of date (lighting changed or the camera moved), so it could not look for "
+                "it. " + put + " Take a new picture later (--drop-new-reference).")
+    if 'not found on the table' in e:
+        return ("Arm 1 dropped the item and could not find it on the table or in the "
+                "label zones. Find it; " + put[0].lower() + put[1:])
+    if 'automatic recovery failed' in e:
+        return "Arm 1 dropped the item and could not pick it up again. " + put
+    return "Arm 1 dropped the item on the way. " + put
+
+
+def recovery_hint(arm, error, reason, failed=None):
     """What the operator should do about a recovery request, in plain words."""
     e = (error or '').lower()
     if reason == 'intervene':
         return "You stepped in. Change anything you need below, then choose where the arm continues."
+    lost = lost_item_hint(error, failed) if arm == 'arm1' else None
+    if lost:
+        return lost
     if 'vacuum failed to pick' in e:
         return ("The cup came up without the item. Check the item can be picked, then "
                 "continue from Bin pick." if arm == 'arm1' else
@@ -413,7 +453,8 @@ class RecoveryPanel:
             w['err'].pack(fill='x', pady=(10, 0))
         tk.Label(col, text="WHAT TO DO", font=d.f_smallb, fg=OVERLAY, bg=MANTLE,
                  anchor='w').pack(fill='x', pady=(12, 2))
-        w['hint'] = tk.Label(col, text=recovery_hint(self.arm, req['error'], req['reason']),
+        w['hint'] = tk.Label(col, text=recovery_hint(self.arm, req['error'], req['reason'],
+                                                     req.get('failed_state')),
                              font=d.f_body, fg=TEXT, bg=MANTLE, anchor='w', justify='left')
         w['hint'].pack(fill='x')
 
