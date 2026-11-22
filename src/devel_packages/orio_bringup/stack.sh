@@ -12,7 +12,7 @@
 #   output      prefix ts_prefix run_bg log kill_bg log_filter_start
 #   stack       start_detached stop_detached follow conf_is stack_service stack_wait_service
 #               stack_bringup_roscore stack_kill_pids
-#   health      container_up roscore_up topic_live zed_depth_mode
+#   health      container_up roscore_up topic_live arm_on_master zed_depth_mode
 #   control PC  control_pc_bringup control_pc_teardown (robot 1, iam-doc)
 #               luisa_bringup luisa_kill_session luisa_kill_stack (robot 2, iam-luisa)
 #   services    main_container_bringup xtion_bringup zed_bringup zed_stop orbbec_bringup
@@ -240,6 +240,11 @@ topic_live()   {  # true once the topic actually streams a message
     timeout 6 docker exec "$ROS1_CONTAINER" bash -c \
         "$_ROS1_SETUP; timeout 4 rostopic echo -n 1 $1" >/dev/null 2>&1
 }
+# A control PC's ROS nodes register once, with the master running when they start. If
+# roscore was restarted since (another launcher found none and started one), they are still
+# running but talk to a master that no longer exists, and their robot_state never appears.
+# $1 = robot number.
+arm_on_master() { _ros_list rostopic 2>/dev/null | grep -qx "/robot_state_publisher_node_$1/robot_state"; }
 zed_depth_mode() {  # the depth mode the running ZED driver was started with
     timeout 6 docker exec "$ROS1_CONTAINER" bash -c \
         "$_ROS1_SETUP; rosparam get /zedm/zed_node/depth/depth_mode" 2>/dev/null
@@ -423,6 +428,8 @@ control_pc_bringup() {
     if [ "$STACK_FRESH" -eq 0 ] && control_pc_up; then
         if control_pc_wedged; then
             log "control PC's franka-interface is wedged (std::bad_cast or a virtual-wall fault since it started) — restarting it."
+        elif ! arm_on_master 1; then
+            log "control PC is running but not on this roscore (roscore was restarted since) — restarting it."
         else
             reuse=1
         fi
@@ -542,6 +549,8 @@ luisa_bringup() {
             log "control PC 2's franka-interface is wedged (std::bad_cast or a virtual-wall fault since it started) — restarting it."
         elif luisa_fi_dead; then
             log "franka-interface on $LUISA_PC has exited (user stop / fault) — restarting robot 2's stack…"
+        elif ! arm_on_master 2; then
+            log "control PC 2 (luisa) is running but not on this roscore (roscore was restarted since) — restarting it."
         else
             reuse=1
         fi
