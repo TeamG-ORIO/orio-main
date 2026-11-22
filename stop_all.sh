@@ -24,7 +24,7 @@ esac
 
 # 1. A run still going: both vacuums off, then the pick loop / sequence, pneumatics and
 #    the RFID node, which run in the main container.
-stop_run_in_container 'dexnet_pnp\.py|full_sequence\.py|pneumatic_control_recovery\.py|db_manager\.py' pnp_cup lbl_cup \
+stop_run_in_container 'dexnet_pnp\.py|orbbec_pick\.py|full_sequence\.py|pneumatic_control_recovery\.py|db_manager\.py' pnp_cup lbl_cup \
     && log "pick loop / sequence / pneumatics / rfid stopped"
 
 # 2. The control-PC processes ON iam-doc, gracefully (see control_pc_teardown).
