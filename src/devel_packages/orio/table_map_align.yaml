@@ -1,0 +1,12 @@
+# Corrections that line the three table cameras up on the lost-item map (table_map.py only;
+# nothing else reads this). Measured 2026-11-22 with 5 cm boxes on the table, against the
+# Orbbec (hand-eye calibrated, ~0.7 mm), arms home:
+#   ZED vs Orbbec, 2 boxes:   ZED reads +8.4/-8.7 mm and +1.0/-8.1 mm (x/y), turn < 1 deg.
+#   Xtion vs ZED, 1 box (+ a pair of boxes for the turn): Xtion reads -34.7/+45.9 mm off,
+#   turned -1.4 deg (box edges; 1.3-2.5 deg over three measurements).
+# Each camera's points are moved: p' = Rz(yaw) (p - pivot) + pivot + (dx, dy), arm 1's frame.
+# The Xtion's own calibration (realsense_tf.yaml, hand-entered) is the real cause; a hand-eye
+# calibration (static_cam_calib.py) would replace its entry here.
+orbbec: {dx: 0.0, dy: 0.0, yaw_deg: 0.0, pivot: [0.0, 0.0]}
+zed:    {dx: -0.0047, dy: 0.0084, yaw_deg: 0.0, pivot: [0.0, 0.0]}
+xtion:  {dx: 0.0300, dy: -0.0375, yaw_deg: 1.4, pivot: [0.502, -0.268]}

@@ -1,0 +1,9 @@
+# The input zone, as marked with mark_input_zone.sh (input_zone_gui.py).
+# The lost-item search (table_map.py) ignores items inside it. Corners in
+# order, arm 1's frame, metres. DexNet's pick area (PICK_BOUNDS) is separate.
+marked: '2026-11-22 17:17:42'
+polygon:
+- [-0.123, -0.741]
+- [0.537, -0.721]
+- [0.539, -0.119]
+- [-0.143, -0.119]

@@ -128,14 +128,17 @@ Each run saves a log to `logging/demo/<timestamp>.log`.
   arm keeps going. It shows what went wrong, the suction, arm and zones now with buttons to
   change them, and the steps the arm can continue from (one marked RECOMMENDED). Without
   the dashboard (`--no-dashboard`, or it was closed) a separate recovery window opens.
-- If arm 1 drops an item on the way to a label zone or the output box, it stops at once.
-  Arm 2 stops and goes home, then arm 1 goes straight home, and the Orbbec camera looks for
-  the item on the table. Arm 1 picks it up and carries on where it was going, from home
-  through only the waypoint nearest there. If it is not on the table, the label zones are checked; an item from the bin
-  that is in neither is taken to be back in the bin. If none of that works, the recovery
-  panel opens. The search compares the table with the saved picture of it empty
-  (`logging/orbbec_pick/reference/`). Each search saves a picture to
-  `logging/demo/<timestamp>.drops/`.
+- If arm 1 drops an item on the way to a label zone or the output box, it finishes the move
+  it is in (smoothly, 2-3 s at most) and stops. Arm 2 stops and goes to labelling safe (if
+  it isn't there already) while arm 1 goes straight home, and all three cameras look for the item on the table. Arm 1 picks it up,
+  takes it straight to the waypoint nearest where it was going, and carries on from there. Items in the input zone are ignored, unless one
+  sticks at least a quarter out of it and is the only item seen. The label zones are left
+  alone, except the one arm 1 was putting the item into or taking it from. Of several
+  items, the one nearest where it was dropped is picked. If it is not on the table, the
+  label zones are checked; an item from the bin that is in neither is taken to be back in
+  the bin. If none of that works, the recovery panel opens. Each camera compares the table
+  with its saved picture of it empty (`logging/table_ref/reference/`). Each search saves a
+  picture to `logging/demo/<timestamp>.drops/`.
 - When the bin is empty, arm 1's card says so and arm 1 only takes labelled items to the
   output. Refill the bin, then click **ITEMS ADDED** on the dashboard's input bin: the item
   window opens, and arm 1 starts picking once you confirm the item and expiry.
@@ -178,7 +181,7 @@ bash run_full_demo.sh
 | `--ik-alternatives N` | If the arm cannot safely reach the planned grasp, try the next best grasp, up to N times (default 4; 0 = give up at once). |
 | `--pick-retries N` | If a pick misses, try a new grasp up to N times before asking you on the dashboard (default 2; 0 = ask at once). |
 | `--no-drop-recovery` | Do not look for a dropped item; ask you on the dashboard instead. The Orbbec is not started. |
-| `--drop-new-reference` | Take a new picture of the empty table at the start (both arms home; clear the table first). |
+| `--drop-new-reference` | Take new pictures of the empty table with all three cameras at the start (both arms home; clear the table first). |
 | `--drop-pick-retries N` | If picking up a dropped item misses, look and try again up to N times (default 1). |
 | `--drop-offset-x M`, `--drop-offset-y M` | Move every pick of a dropped item by this many metres. |
 | `--pnp-vacuum-min N` | Raw vacuum reading that counts as holding an item (default 800). Open air reads about 600, a good seal over 1000. |
@@ -226,6 +229,29 @@ still going.
 ```bash
 bash stop_all.sh
 ```
+
+---
+
+## `mark_input_zone.sh`
+
+Opens a window showing the table from above (all three cameras) where you outline two areas
+for `run_full_demo.sh`'s search for a dropped item:
+
+- **Table**: only the table is searched. Everything outside it (the floor, the bench beside
+  the table, anything lying there) is ignored. Not marked: the whole picture is searched.
+- **Input zone**: items inside it are ignored. Not marked: DexNet's pick area rectangle.
+
+DexNet's pick area itself does not change. Needs the stack running.
+
+```bash
+bash mark_input_zone.sh           # on the saved picture of the empty table
+bash mark_input_zone.sh --live    # on a new picture from the cameras
+```
+
+Choose **Table** or **Input zone** at the top. Click to add a corner (click on an edge to add
+one there), drag a corner to move it, right-click a corner to remove it, then **Save both**.
+Saves to `src/devel_packages/orio/table_area.yaml` and `input_zone.yaml`; the next run uses
+them.
 
 ---
 

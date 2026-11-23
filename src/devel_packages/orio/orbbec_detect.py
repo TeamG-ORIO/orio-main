@@ -63,8 +63,8 @@ class TableDetector:
     def __init__(self, ref_color, ref_depth, geo=None, bounds=None,
                  color_thresh=25.0, height_thresh=0.008, max_height=0.15,
                  min_area=200, open_px=3, close_px=7, shadow_filter=True,
-                 stale_frac=0.25, top_radius_px=12, keepouts=(), min_inside=0.25,
-                 min_item_area=1000, min_color_frac=0.2):
+                 stale_frac=0.25, top_radius_px=12, keepouts=(), includes=(), min_inside=0.25,
+                 min_item_area=1000, min_color_frac=0.2, view_bounds=None, drift_block=0):
         self.geo = geo or OrbbecGeometry()
         self.bounds = dict(DEFAULT_BOUNDS, **(bounds or {}))
         self.color_thresh = float(color_thresh)
@@ -79,6 +79,9 @@ class TableDetector:
         # zones): [(name, x, y, radius)], arm 1's frame. A blob centred in one is reported
         # as being there, never picked.
         self.keepouts = [(str(n), float(x), float(y), float(r)) for n, x, y, r in keepouts]
+        # Areas that are pickable even where they lie outside the bounds (a label zone the
+        # item was lost at): same form. Both lists can be changed per look with set_areas().
+        self.includes = [(str(n), float(x), float(y), float(r)) for n, x, y, r in includes]
         # An item whose centroid is outside the pick region but at least min_inside of it
         # inside is picked at the centroid of the part of it inside the region; with less
         # inside it is beyond the recovery zone.
@@ -89,6 +92,12 @@ class TableDetector:
         # drift since the reference), not an item.
         self.min_item_area = int(min_item_area)
         self.min_color_frac = float(min_color_frac)
+        # Depth drift: with drift_block > 0 the bare table's height change is measured in
+        # blocks of that many pixels (median over pixels that did not change colour and are
+        # within 3 cm of the reference) and taken off before the height test, so a part of
+        # the view whose depth jumped since the reference (the Orbbec's did by ~1 cm over a
+        # fifth of the table after a restart, 20261122) does not read as raised.
+        self.drift_block = int(drift_block)
 
         self.H, self.W = ref_depth.shape
         if ref_color.shape[:2] != (self.H, self.W):
@@ -104,9 +113,12 @@ class TableDetector:
         # hose, the arm) hit the table plane well outside the region and drop out too.
         v, u = np.mgrid[0:self.H, 0:self.W]
         plane = self.ray_to_plane(u, v, 0.0)
+        self._plane = plane
         self.roi = self.in_bounds(plane[..., 0], plane[..., 1])
-        self.view = self.in_bounds(plane[..., 0], plane[..., 1], VIEW_BOUNDS)
-        # Where arm 1 can pick (bounds minus keep-outs), per pixel at the table, for drawing.
+        # Where changes are looked for (table_map.py widens it for every camera).
+        self.view = self.in_bounds(plane[..., 0], plane[..., 1], view_bounds or VIEW_BOUNDS)
+        # Where arm 1 can pick (bounds plus includes, minus keep-outs), per pixel at the
+        # table, for drawing.
         self.zone_px = self.in_zone(plane[..., 0], plane[..., 1])
         self.table_z = float(_nanmedian(self.ref_z[self.roi]))
         if not np.isfinite(self.table_z):
@@ -129,17 +141,34 @@ class TableDetector:
         t = (z0 - o[2]) / d[..., 2]
         return o + d * t[..., None]
 
-    def keepout(self, x, y):
-        """Name of the keep-out area (x, y) is in, or None."""
-        for name, kx, ky, r in self.keepouts:
+    def set_areas(self, keepouts=(), includes=()):
+        """Change the keep-outs and the included areas for the next looks."""
+        self.keepouts = [(str(n), float(x), float(y), float(r)) for n, x, y, r in keepouts]
+        self.includes = [(str(n), float(x), float(y), float(r)) for n, x, y, r in includes]
+        self.zone_px = self.in_zone(self._plane[..., 0], self._plane[..., 1])
+
+    @staticmethod
+    def _area_at(areas, x, y):
+        for name, kx, ky, r in areas:
             if np.hypot(x - kx, y - ky) <= r:
                 return name
         return None
 
+    def keepout(self, x, y):
+        """Name of the keep-out area (x, y) is in, or None."""
+        return self._area_at(self.keepouts, x, y)
+
+    def included(self, x, y):
+        """Name of the included area (x, y) is in, or None."""
+        return self._area_at(self.includes, x, y)
+
     def in_zone(self, x, y, margin=0.0):
-        """Pickable: inside the bounds (by margin, m) and outside every keep-out."""
+        """Pickable: inside the bounds (by margin, m) or an included area, and outside
+        every keep-out."""
         x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
         ok = self.in_bounds(x, y, margin=margin)
+        for _name, kx, ky, r in self.includes:
+            ok = ok | (np.hypot(x - kx, y - ky) <= r)
         for _name, kx, ky, r in self.keepouts:
             ok = ok & (np.hypot(x - kx, y - ky) > r)
         return ok
@@ -180,6 +209,8 @@ class TableDetector:
         base = np.where(np.isfinite(self.ref_z), self.ref_z, self.table_z)
         with np.errstate(invalid="ignore"):
             dz = z - base
+            if self.drift_block > 0:
+                dz = dz - self._drift(dz, col_change)
             above = dz > self.height_thresh
             too_high = (z - self.table_z) > self.max_height   # arm, hose, a hand
             at_table = np.abs(dz) < self.height_thresh
@@ -190,7 +221,23 @@ class TableDetector:
         # The tube where it is now, and where it was in the reference (the table it uncovered).
         tube = self.tube_mask(color) | self.ref_tube
         raw = (col_change | above) & self.view & ~too_high & ~tube
-        return raw, z, dict(col=col_change, above=above, tube=tube)
+        return raw, z, dict(col=col_change, above=above, tube=tube, dz=dz)
+
+    def _drift(self, dz, col_change):
+        """The bare table's height change per drift_block x drift_block block (0 where a
+        block has too little bare table), smoothly upsampled to every pixel."""
+        b = self.drift_block
+        H, W = dz.shape
+        hb, wb = -(-H // b), -(-W // b)
+        with np.errstate(invalid="ignore"):
+            bare = np.where(np.isfinite(dz) & (np.abs(dz) < 0.03) & ~col_change, dz, np.nan)
+        pad = np.full((hb * b, wb * b), np.nan, np.float32)
+        pad[:H, :W] = bare
+        blocks = pad.reshape(hb, b, wb, b).transpose(0, 2, 1, 3).reshape(hb, wb, b * b)
+        n = np.isfinite(blocks).sum(axis=2)
+        med = _nanmedian(blocks, axis=2)
+        med = np.where(n >= b * b // 8, med, 0.0).astype(np.float32)
+        return cv2.resize(med, (W, H), interpolation=cv2.INTER_LINEAR)[:H, :W]
 
     def detect(self, color, depth):
         """Returns a dict: ok, reason, and on success the grasp (arm 1, metres) and the
@@ -318,6 +365,7 @@ class TableDetector:
                              if valid.any() else float("nan"))
         p = self.ray_to_plane(np.array(cu), np.array(cv_), max(z_top, self.table_z))
         it["grasp"] = [float(p[0]), float(p[1]), float(p[2])]
+        it["included"] = self.included(float(p[0]), float(p[1]))   # e.g. "label zone B", or None
         return it
 
     def _inside_centroid(self, us, vs, z_item):
@@ -346,13 +394,14 @@ class TableDetector:
                                  cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(img, zc, -1, (90, 230, 90), 2)
         ang = np.linspace(0, 2 * np.pi, 64)
-        for name, kx, ky, r in self.keepouts:
-            pts = np.stack([kx + r * np.cos(ang), ky + r * np.sin(ang),
-                            np.full_like(ang, self.table_z)], axis=-1)
-            uv = self.geo.arm1_to_pixel(pts)[:, :2].round().astype(np.int32)
-            cv2.polylines(img, [uv.reshape(-1, 1, 2)], True, (230, 80, 230), 2)
-            cu, cv_ = self.geo.arm1_to_pixel(np.array([kx, ky, self.table_z]))[:2]
-            self._text(img, name, (int(cu) - 40, int(cv_)), (230, 80, 230), 0.45)
+        for areas, colour in ((self.keepouts, (230, 80, 230)), (self.includes, (90, 230, 90))):
+            for name, kx, ky, r in areas:
+                pts = np.stack([kx + r * np.cos(ang), ky + r * np.sin(ang),
+                                np.full_like(ang, self.table_z)], axis=-1)
+                uv = self.geo.arm1_to_pixel(pts)[:, :2].round().astype(np.int32)
+                cv2.polylines(img, [uv.reshape(-1, 1, 2)], True, colour, 2)
+                cu, cv_ = self.geo.arm1_to_pixel(np.array([kx, ky, self.table_z]))[:2]
+                self._text(img, name, (int(cu) - 40, int(cv_)), colour, 0.45)
         mask = det.get("mask")
         if mask is not None:
             ov = img.copy()
@@ -388,7 +437,7 @@ class TableDetector:
         cv2.rectangle(img, (0, 0), (img.shape[1], 30), (25, 25, 25), -1)
         self._text(img, msg, (8, 21), colour, 0.6, 2)
         cv2.rectangle(img, (0, img.shape[0] - 24), (img.shape[1], img.shape[0]), (25, 25, 25), -1)
-        self._text(img, "green: arm 1 can reach   pink: label zones   red: grasp",
+        self._text(img, "green: arm 1 can pick here   pink: label zones left alone   red: grasp",
                    (8, img.shape[0] - 8), (225, 225, 225), 0.45)
         return img
 
@@ -409,12 +458,14 @@ class TableDetector:
         img = cv2.cvtColor(det["color"], cv2.COLOR_RGB2BGR).copy()
         roi_c, _ = cv2.findContours(self.roi_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         cv2.drawContours(img, roi_c, -1, (0, 220, 255), 1)
-        for name, kx, ky, r in self.keepouts:   # keep-outs, in magenta, at table height
-            ang = np.linspace(0, 2 * np.pi, 48)
-            pts = np.stack([kx + r * np.cos(ang), ky + r * np.sin(ang),
-                            np.full_like(ang, self.table_z)], axis=-1)
-            uv = self.geo.arm1_to_pixel(pts)[:, :2].round().astype(np.int32)
-            cv2.polylines(img, [uv.reshape(-1, 1, 2)], True, (255, 0, 255), 1)
+        # Keep-outs in magenta and included areas in green, at table height.
+        for areas, colour in ((self.keepouts, (255, 0, 255)), (self.includes, (0, 255, 0))):
+            for name, kx, ky, r in areas:
+                ang = np.linspace(0, 2 * np.pi, 48)
+                pts = np.stack([kx + r * np.cos(ang), ky + r * np.sin(ang),
+                                np.full_like(ang, self.table_z)], axis=-1)
+                uv = self.geo.arm1_to_pixel(pts)[:, :2].round().astype(np.int32)
+                cv2.polylines(img, [uv.reshape(-1, 1, 2)], True, colour, 1)
         if det.get("mask") is not None:
             ov = img.copy()
             ov[det["mask"]] = (0, 200, 0)

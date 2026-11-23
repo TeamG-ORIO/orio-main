@@ -136,10 +136,16 @@ def lost_item_hint(error, failed):
     if 'could not pick the item up' in e:
         return ("Arm 1 dropped the item, found it, but the cup did not hold it when it "
                 "tried to pick it up again. " + put)
-    if 'no longer matches' in e:
-        return ("Arm 1 dropped the item, but the Orbbec's picture of the empty table is out "
-                "of date (lighting changed or the camera moved), so it could not look for "
-                "it. " + put + " Take a new picture later (--drop-new-reference).")
+    if 'no longer match' in e:
+        return ("Arm 1 dropped the item, but the cameras' pictures of the empty table are out "
+                "of date (lighting changed or a camera moved), so it could not look for "
+                "it. " + put + " Take new pictures later (--drop-new-reference).")
+    if 'from where arm 1 lost it' in e:
+        return ("Arm 1 dropped the item, but the only item the cameras saw lies too far from "
+                "where it was dropped to be sure it is the one. " + put)
+    if "input zone's edge" in e:
+        return ("Arm 1 dropped the item, and several items lie across the edge of the input "
+                "zone, so it cannot tell which one it dropped. " + put)
     if 'not found on the table' in e:
         return ("Arm 1 dropped the item and could not find it on the table or in the "
                 "label zones. Find it; " + put[0].lower() + put[1:])
