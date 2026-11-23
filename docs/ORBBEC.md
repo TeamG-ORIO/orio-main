@@ -39,12 +39,15 @@ can be changed with `-- --x-min ...` etc. Rerun a saved scan offline:
 
 ## Lost items in the full demo
 
-`full_sequence.py` (`RecoverDrop`). When the pick cup's vacuum check fails while arm 1
-carries an item (before the drop in a label zone, after the pick from one, before the
-drop in the output box):
+`full_sequence.py` (`RecoverDrop`). While arm 1 carries an item (bin to label zone, label
+zone to output), its moves watch the pick cup: once it reads empty for 0.3 s (no has-item
+and raw at or below `--pnp-vacuum-min`), the move is cancelled and arm 1 stops where it is.
+The vacuum check on arrival (before the drop in a zone or the output box) still applies.
 
-1. The cup goes off and arm 1 goes home. Arm 2 stops at its next pause point and goes
-   home too (arm 1 moves it there and, afterwards, back to where it stopped).
+1. The cup goes off. Arm 2 stops its move at once and goes home (a move at contact, e.g. pressing a label,
+   is finished first; between moves it stops at its next pause point). Arm 1 moves it
+   there and, afterwards, back to where it stopped, where it finishes that move. Then arm
+   1 goes straight home from where it stopped.
 2. The Orbbec compares the table with the saved empty-table picture,
    `logging/orbbec_pick/reference/` (taken by `run_orbbec_pick.sh`, arm home).
    `--drop-new-reference` takes a new one at start-up, both arms home; so does a run
@@ -63,8 +66,10 @@ drop in the output box):
    wider blue area (an item in blue packaging) still counts.
 3. Found: arm 1 picks it at its centroid, goes home with it, arm 2 goes back, and arm 1
    carries on: to a label zone (an item from the bin) or to the output (a labelled item;
-   the zone it came from is looked at again as after any zone pick). A pick that comes up
-   empty is retried `--drop-pick-retries` times.
+   the zone it came from is looked at again as after any zone pick). From home it goes
+   through only the waypoint nearest the destination: zone B is home → L2_INTER → zone B
+   (not L1_INTER → L2_INTER); zone A (L1_INTER) and the output (L2_INTER) are unchanged.
+   A pick that comes up empty is retried `--drop-pick-retries` times.
 4. Not on the table: the label zones are looked at (ZED). A labelled item back in its zone
    is picked from there again; an item from the bin in an empty zone is labelled there.
    An item from the bin seen nowhere is taken to be back in the bin.

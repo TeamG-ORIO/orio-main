@@ -128,9 +128,10 @@ Each run saves a log to `logging/demo/<timestamp>.log`.
   arm keeps going. It shows what went wrong, the suction, arm and zones now with buttons to
   change them, and the steps the arm can continue from (one marked RECOMMENDED). Without
   the dashboard (`--no-dashboard`, or it was closed) a separate recovery window opens.
-- If arm 1 drops an item on the way to a label zone or the output box, both arms go home
-  and the Orbbec camera looks for it on the table. Arm 1 picks it up and carries on where it
-  was going. If it is not on the table, the label zones are checked; an item from the bin
+- If arm 1 drops an item on the way to a label zone or the output box, it stops at once.
+  Arm 2 stops and goes home, then arm 1 goes straight home, and the Orbbec camera looks for
+  the item on the table. Arm 1 picks it up and carries on where it was going, from home
+  through only the waypoint nearest there. If it is not on the table, the label zones are checked; an item from the bin
   that is in neither is taken to be back in the bin. If none of that works, the recovery
   panel opens. The search compares the table with the saved picture of it empty
   (`logging/orbbec_pick/reference/`). Each search saves a picture to

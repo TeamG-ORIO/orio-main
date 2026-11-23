@@ -49,6 +49,7 @@ Type 'q' + Enter at any idle moment to stop cleanly.
 """
 
 import argparse
+import contextlib
 import datetime
 import gc
 import json
@@ -261,6 +262,10 @@ DROP_SETTLE_S = 1.0          # s at home before a picture: the hose stops swingi
 DROP_SCAN_FRAMES = 5         # frames averaged per look
 DROP_REF_FRAMES = 15         # frames averaged for the empty-table picture
 DROP_ARM2_WAIT_S = 60.0      # s arm 1 waits for arm 2 to reach a pause point
+# While arm 1 carries an item (the `carrying` blocks), its move stops the moment the pick cup
+# reads empty for this long: no has-item and the raw reading at or below --pnp-vacuum-min.
+# The raw reading comes every 0.1 s (pneumatic_control_recovery.py VAC_POLL_PERIOD).
+DROP_WATCH_S = 0.3
 DEFAULT_DROP_PICK_RETRIES = 1
 # The dashboard's GRASP PLAN panel shows the newest picture here (orio_dashboard.py
 # GRASP_DIR); each look for a lost item puts its picture there too, as drop_*.png.
@@ -417,9 +422,41 @@ class ItemDropped(RuntimeError):
 # zone's item count when it was labelled, depth = the item's height.
 _drop = {}
 
-# Set while arm 1 recovers a lost item: arm 2 stops at its next pause point (gate), arm 1
-# moves it home for the Orbbec's picture and back to where it stopped, then clears this.
+# Set while arm 1 recovers a lost item: arm 2 stops its move at once (or, between moves, at
+# its next pause point), arm 1 moves it home for the Orbbec's picture and back to where it
+# stopped, then clears this and arm 2 finishes the move it was in.
 arm2_hold = threading.Event()
+
+# What arm 1 carries during a `carrying` block (the _drop fields), else None: RobotHardware's
+# moves watch the pick cup while it is set.
+_carry = None
+
+# Set by RecoverDrop when it brings a recovered item home: the next transit starts at the
+# waypoint nearest its destination (DropToZone to zone B skips L1_INTER).
+_arm1_from_home = False
+
+
+@contextlib.contextmanager
+def carrying(state, zone=None, n_before=0, depth=0.0):
+    """Arm 1 carries an item through this block: a move in it stops as soon as the pick cup
+    loses the item, and raises ItemDropped (see RobotHardware._watch_carry)."""
+    global _carry
+    _carry = dict(state=state, zone=zone, n_before=int(n_before or 0), depth=float(depth))
+    try:
+        yield
+    finally:
+        _carry = None
+
+
+def _item_lost(info, msg):
+    """Record what arm 1 was doing (for RecoverDrop) and return the ItemDropped to raise.
+    With drop recovery on, arm 2 is told to head home now rather than when RecoverDrop
+    starts."""
+    _drop.clear()
+    _drop.update(info)
+    if drop_finder is not None:
+        arm2_hold.set()
+    return ItemDropped(msg)
 
 
 class InterventionRequested(Exception):
@@ -520,19 +557,8 @@ class PauseControl:
         if raise_on_stop and _take_intervention(arm):
             raise InterventionRequested("Operator asked to intervene (dashboard)")
         if arm == 'arm2' and arm2_hold.is_set():
-            # Arm 1 is recovering a lost item and moves this arm home and back meanwhile.
-            self.held[arm] = True
-            log.info("[Pause] ARM2 waiting while arm 1 recovers a lost item")
-            try:
-                while arm2_hold.is_set():
-                    if _stopping() or shutdown_event.is_set() or rospy.is_shutdown():
-                        if raise_on_stop:
-                            raise KeyboardInterrupt
-                        return True
-                    time.sleep(0.1)
-            finally:
-                self.held[arm] = False
-            log.info("[Pause] ARM2 resuming after the lost-item recovery")
+            if self.hold_for_recovery(raise_on_stop):
+                return True
         if self._running.is_set():
             return False
         self.held[arm] = True
@@ -556,6 +582,24 @@ class PauseControl:
             self.held[arm] = False
         log.info("[Pause] %s resuming", arm.upper())
         return True
+
+    def hold_for_recovery(self, raise_on_stop=True):
+        """Arm 2 waits here while arm 1 recovers a lost item (arm2_hold), standing still:
+        arm 1 moves it home and back meanwhile. True if it was stopped on the way (then
+        KeyboardInterrupt with raise_on_stop)."""
+        self.held['arm2'] = True
+        log.info("[Pause] ARM2 waiting while arm 1 recovers a lost item")
+        try:
+            while arm2_hold.is_set():
+                if _stopping() or shutdown_event.is_set() or rospy.is_shutdown():
+                    if raise_on_stop:
+                        raise KeyboardInterrupt
+                    return True
+                time.sleep(0.1)
+        finally:
+            self.held['arm2'] = False
+        log.info("[Pause] ARM2 resuming after the lost-item recovery")
+        return False
 
 
 class ArmStatus:
@@ -954,7 +998,7 @@ class RobotHardware:
                                                        kwargs["duration"])
         arm_status.set(arm_name, activity=desc, moving=True)
         try:
-            self._move_timed(arm_name, motion_fn, args, kwargs, timeout, desc)
+            self._move_timed(arm_name, motion_fn, args, kwargs, timeout, desc, pausable)
         finally:
             arm_status.set(arm_name, moving=False)
 
@@ -980,7 +1024,7 @@ class RobotHardware:
         floor = max(MIN_MOVE_S, MIN_JERK_PEAK * travel / MAX_PEAK_JOINT_SPEED)
         return float(min(duration, max(duration / motion_speed, floor)))
 
-    def _move_timed(self, arm_name, motion_fn, args, kwargs, timeout, desc):
+    def _move_timed(self, arm_name, motion_fn, args, kwargs, timeout, desc, pausable=True):
         duration = kwargs.get("duration", 5)
         if timeout is None:
             timeout = float(duration) + self.motion_timeout_margin
@@ -992,11 +1036,17 @@ class RobotHardware:
             ev.data.update(desc=desc, duration=float(duration), timeout=float(timeout))
             if args and np.ndim(args[0]) == 1:
                 ev.data['joints'] = [float(j) for j in args[0]]
-            faults = self._run_motion(arm_name, motion_fn, args, kwargs, timeout, desc)
+            faults = self._run_motion(arm_name, motion_fn, args, kwargs, timeout, desc,
+                                      pausable)
             ev.data['faults'] = faults
 
-    def _run_motion(self, arm_name, motion_fn, args, kwargs, timeout, desc):
+    def _run_motion(self, arm_name, motion_fn, args, kwargs, timeout, desc, pausable=True):
         """Issue the motion and poll it to completion; returns the recovered fault count.
+
+        Lost items: arm 1 carrying one (a `carrying` block) stops the move the moment its
+        cup reads empty (_watch_carry), and arm 2 stops a pausable move the moment arm 1
+        starts recovering (arm2_hold), waits while arm 1 moves it home and back, then
+        finishes the move.
 
         is_skill_done(ignore_errors=False) RAISES on a controller fault rather
         than silently swallowing it. Most of what it raises is RECOVERABLE
@@ -1016,7 +1066,19 @@ class RobotHardware:
         reissued = False
         rate = rospy.Rate(20)
         faults = 0
+        empty_since = None
         while True:
+            if arm_name == 'arm1' and _carry is not None:
+                empty_since = self._watch_carry(empty_since, desc)
+            elif arm_name == 'arm2' and pausable and arm2_hold.is_set():
+                self._stop_for_recovery(desc)
+                deadline = rospy.Time.now() + rospy.Duration(timeout)
+                self._wait_controller_ready(arm_name, deadline, desc)
+                log.info("[Move] %s (arm2): finishing the move from where it stopped", desc)
+                motion_fn(*args, **kwargs)
+                issued = time.monotonic()
+                reissued = False
+                continue
             try:
                 done = arm.is_skill_done(ignore_errors=False)
             except Exception as exc:   # FrankaArmException / ...NotReadyException
@@ -1068,6 +1130,39 @@ class RobotHardware:
                 self._abort_skill(arm_name)
                 raise KeyboardInterrupt
             rate.sleep()
+
+    def pnp_lost(self):
+        """True when the pick cup reads empty by assert_vacuum's measure (no has-item, raw at
+        or below --pnp-vacuum-min); never while its checks are off."""
+        if disable_pneumatics or no_pnp_vacuum_test or self.pnp_has_item:
+            return False
+        return self.pnp_raw is None or self.pnp_raw <= pnp_pick_raw_min
+
+    def _watch_carry(self, empty_since, desc):
+        """Arm 1 carries an item (_carry): once the cup has read empty for DROP_WATCH_S,
+        stop the move where the arm is and raise ItemDropped. Returns when the cup started
+        reading empty (None while it holds)."""
+        if not self.pnp_lost():
+            return None
+        now = time.monotonic()
+        if empty_since is None:
+            return now
+        if now - empty_since < DROP_WATCH_S:
+            return empty_since
+        exc = _item_lost(_carry, "PNP lost the item during '%s' (has-item off, raw %s, needs "
+                                 "> %d): arm 1 stopped there" % (desc, self.pnp_raw,
+                                                                pnp_pick_raw_min))
+        log.error("[Move] %s", exc)
+        self._abort_skill('arm1')
+        raise exc
+
+    def _stop_for_recovery(self, desc):
+        """Arm 1 lost its item: arm 2 stops this move where it is and holds still while arm
+        1 moves it home and back (RecoverDrop._park_arm2)."""
+        log.warning("[Move] %s (arm2): stopping here, arm 1 lost its item", desc)
+        self._abort_skill('arm2')
+        self._wait_controller_ready('arm2', rospy.Time.now() + rospy.Duration(10.0), desc)
+        pause_ctl.hold_for_recovery()
 
     def _wait_controller_ready(self, arm_name, deadline, desc):
         """Block until franka-interface reports ready, so no skill is sent mid-recovery.
@@ -2509,9 +2604,8 @@ def _assert_carrying(state, zone=None, n_before=0, depth=0.0):
     try:
         hardware.assert_vacuum('pnp', True)
     except RuntimeError as exc:
-        _drop.clear()
-        _drop.update(state=state, zone=zone, n_before=int(n_before or 0), depth=float(depth))
-        raise ItemDropped(str(exc))
+        raise _item_lost(dict(state=state, zone=zone, n_before=int(n_before or 0),
+                              depth=float(depth)), str(exc))
 
 
 class HumanRecoveryArm1(smach.State):
@@ -2883,6 +2977,7 @@ class DropToZone(smach.State):
                              output_keys=['recovery_failed_state', 'recovery_error_msg'])
 
     def _run(self, userdata):
+        global _arm1_from_home
         log.info("[DropToZone] Entering state (item_depth=%.4f)", userdata.item_depth)
         pause_ctl.gate('arm1')
         target_zone = None
@@ -2908,31 +3003,30 @@ class DropToZone(smach.State):
 
         try:
             arm1 = hardware.pick_and_place_arm
-            if target_zone == 'A':
-                int_joints = hardware.pose_to_joints("L1_INTER", depth_offset=manager.depths[target_zone])
-                place_joints = hardware.pose_to_joints("LABEL_ZONE_1", depth_offset=manager.depths[target_zone] + 0.01)
-                log.info("[DropToZone] place_joints for LABEL_ZONE_1: %s", np.round(place_joints, 4))
-                hardware._move('arm1', arm1.goto_joints, int_joints, duration=3, desc="transit L1_INTER")
-                hardware._move('arm1', arm1.goto_joints, place_joints, duration=3, desc="place in zone A")
+            depth = manager.depths[target_zone]
+            tag = "LABEL_ZONE_1" if target_zone == 'A' else "LABEL_ZONE_2"
+            route = ["L1_INTER"] if target_zone == 'A' else ["L1_INTER", "L2_INTER"]
+            if _arm1_from_home:
+                # A recovered item, from home: only the waypoint nearest the zone.
+                route = route[-1:]
+                _arm1_from_home = False
+            # Transit times: 3 s for a single leg out of the bin or home, 2 s each for two.
+            leg_s = 3 if len(route) == 1 else 2
+            route_joints = [hardware.pose_to_joints(wp, depth_offset=depth) for wp in route]
+            place_joints = hardware.pose_to_joints(tag, depth_offset=depth + 0.01)
+            log.info("[DropToZone] place_joints for %s: %s (via %s)", tag,
+                     np.round(place_joints, 4), " -> ".join(route))
+            with carrying('DROP_TO_ZONE', depth=userdata.item_depth):
+                for wp, q in zip(route, route_joints):
+                    hardware._move('arm1', arm1.goto_joints, q, duration=leg_s,
+                                   desc="transit %s" % wp)
+                hardware._move('arm1', arm1.goto_joints, place_joints, duration=3,
+                               desc="place in zone %s" % target_zone)
                 _assert_carrying('DROP_TO_ZONE', depth=userdata.item_depth)
-                call_trigger_service('/orio/pnp_cup/off')
-                rospy.sleep(pnp_release_s)
-
-                hardware._move('arm1', arm1.reset_joints, duration=2, desc="reset after drop A",
-                               pausable=False)
-            else:
-                int1_joints = hardware.pose_to_joints("L1_INTER", depth_offset=manager.depths[target_zone])
-                int2_joints = hardware.pose_to_joints("L2_INTER", depth_offset=manager.depths[target_zone])
-                place_joints = hardware.pose_to_joints("LABEL_ZONE_2", depth_offset=manager.depths[target_zone] + 0.01)
-                log.info("[DropToZone] place_joints for LABEL_ZONE_2: %s", np.round(place_joints, 4))
-                hardware._move('arm1', arm1.goto_joints, int1_joints, duration=2, desc="transit L1_INTER")
-                hardware._move('arm1', arm1.goto_joints, int2_joints, duration=2, desc="transit L2_INTER")
-                hardware._move('arm1', arm1.goto_joints, place_joints, duration=3, desc="place in zone B")
-                _assert_carrying('DROP_TO_ZONE', depth=userdata.item_depth)
-                call_trigger_service('/orio/pnp_cup/off')
-                rospy.sleep(pnp_release_s)
-                hardware._move('arm1', arm1.reset_joints, duration=2, desc="reset after drop B",
-                               pausable=False)
+            call_trigger_service('/orio/pnp_cup/off')
+            rospy.sleep(pnp_release_s)
+            hardware._move('arm1', arm1.reset_joints, duration=2,
+                           desc="reset after drop %s" % target_zone, pausable=False)
             arm_status.set('arm1', target=None)
 
 
@@ -3094,9 +3188,10 @@ class RetrieveFromZone(smach.State):
             log.info("[RetrieveFromZone] Retracting to pre-pick height")
             hardware._move('arm1', arm1.goto_joints, pre_pick_joints, duration=2, desc="retract at zone",
                            pausable=False)
-            hardware._move('arm1', arm1.goto_joints, int_joints, duration=2, desc="transit from zone")
-
-            _assert_carrying('RETRIEVE', zone=target_zone, n_before=n_before, depth=carried)
+            with carrying('RETRIEVE', zone=target_zone, n_before=n_before, depth=carried):
+                hardware._move('arm1', arm1.goto_joints, int_joints, duration=2,
+                               desc="transit from zone")
+                _assert_carrying('RETRIEVE', zone=target_zone, n_before=n_before, depth=carried)
         except Exception:
             with manager.lock:
                 manager.busy[target_zone] = False
@@ -3119,7 +3214,7 @@ class PlaceOutput(smach.State):
                              output_keys=['recovery_failed_state', 'recovery_error_msg'])
 
     def _run(self, userdata):
-        global _items_placed_output
+        global _items_placed_output, _arm1_from_home
         log.info("[PlaceOutput] Entering state (retrieved_depth=%.4f)", userdata.retrieved_depth)
         # --zero-item-depth: drop every item at the same height, reaching into
         # the output box by the fixed margin alone (ported from dexnet_pnp.py).
@@ -3135,10 +3230,16 @@ class PlaceOutput(smach.State):
         arm_status.set('arm1', target='output')
         # From zone B arm 1 is at L2_INTER already; from zone A, or from an item picked up
         # off the table (RecoverDrop: retrieved_zone 'TABLE'), it goes through it.
-        if userdata.retrieved_zone != 'B':
-            hardware._move('arm1', arm1.goto_joints, int_joints, duration=3, desc="transit L2_INTER")
-        hardware._move('arm1', arm1.goto_joints, drop_joints, duration=3, desc="goto output")
-        _assert_carrying('PLACE_OUTPUT', zone=userdata.retrieved_zone, depth=userdata.retrieved_depth)
+        # L2_INTER is already the waypoint nearest the output, so from home (_arm1_from_home)
+        # the route is the same.
+        _arm1_from_home = False
+        with carrying('PLACE_OUTPUT', zone=userdata.retrieved_zone, depth=userdata.retrieved_depth):
+            if userdata.retrieved_zone != 'B':
+                hardware._move('arm1', arm1.goto_joints, int_joints, duration=3,
+                               desc="transit L2_INTER")
+            hardware._move('arm1', arm1.goto_joints, drop_joints, duration=3, desc="goto output")
+            _assert_carrying('PLACE_OUTPUT', zone=userdata.retrieved_zone,
+                             depth=userdata.retrieved_depth)
         call_trigger_service('/orio/pnp_cup/off')
         rospy.sleep(pnp_release_s)
 
@@ -3246,12 +3347,14 @@ drop_finder = None   # a DropFinder when the Orbbec is up (main()); None = no lo
 
 class RecoverDrop(smach.State):
     """Arm 1 lost the item it carried (ItemDropped in DROP_TO_ZONE, RETRIEVE or
-    PLACE_OUTPUT). Cup off, both arms home (arm 2 stops at its next pause point and is
-    moved home and later back to where it stopped), and the Orbbec looks at the table:
+    PLACE_OUTPUT). Arm 1 stopped where it was the moment its cup read empty (_watch_carry)
+    and arm 2 stopped its move too (arm2_hold). Cup off, arm 2 home (later back to where it
+    stopped, to finish its move), then arm 1 straight home, and the Orbbec looks at the table:
 
     - on the table (the pick region, outside the label zones): arm 1 picks it at its
       centroid, straight down, goes home with it and carries on where it was going:
-      DROP_TO_ZONE, or PLACE_OUTPUT for an item already labelled;
+      DROP_TO_ZONE, or PLACE_OUTPUT for an item already labelled, from home through only
+      the waypoint nearest the destination (_arm1_from_home);
     - otherwise the label zones are looked at (ZED): an item from the bin that fell into
       an empty zone is labelled there; a labelled item that fell back into its zone is
       picked from it again (RETRIEVE);
@@ -3269,9 +3372,10 @@ class RecoverDrop(smach.State):
 
     # ── arm 2 out of the picture ──────────────────────────────────────────────
     def _park_arm2(self):
-        """Stop arm 2 at its next pause point and send it home. Returns the joints to send
-        it back to, or None when it was not moved (it is in its recovery window, or its
-        machine has ended)."""
+        """Stop arm 2 (mid-move, or between moves at its next pause point; a move at
+        contact is finished first) and send it home. Returns the joints to send it back to,
+        or None when it was not moved (it is in its recovery window, or its machine has
+        ended)."""
         arm2_hold.set()
         deadline = time.time() + DROP_ARM2_WAIT_S
         arm_status.set('arm1', activity="Lost the item: waiting for arm 2 to stop")
@@ -3398,7 +3502,7 @@ class RecoverDrop(smach.State):
 
     def _search(self, userdata, origin, zone, n_before):
         """Look, pick, decide. Returns the outcome; raises when it has to stop for help."""
-        global _held_item
+        global _held_item, _arm1_from_home
         for attempt in range(opts.drop_pick_retries + 1):
             arm_status.set('arm1', activity="Lost item: looking for it on the table (Orbbec)",
                            target=None)
@@ -3422,6 +3526,7 @@ class RecoverDrop(smach.State):
                 hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=3,
                                desc="home with the recovered item", pausable=False)
                 events.emit('drop', 'recovered', origin=origin, attempt=attempt + 1, ok=True)
+                _arm1_from_home = True
                 depth = float(det['grasp'][2])
                 if origin == 'DROP_TO_ZONE':
                     userdata.item_depth = depth
@@ -3463,17 +3568,17 @@ class RecoverDrop(smach.State):
         origin = _drop.get('state') or getattr(userdata, 'recovery_failed_state', 'UNKNOWN')
         zone, n_before = _drop.get('zone'), int(_drop.get('n_before') or 0)
         err = getattr(userdata, 'recovery_error_msg', '')
-        log.warning("[DropRecovery] %s lost the item (%s): both arms home, then the Orbbec "
-                    "looks for it", origin, err)
+        log.warning("[DropRecovery] %s lost the item (%s): arm 2 home, then arm 1, then the "
+                    "Orbbec looks for it", origin, err)
         events.emit('drop', 'lost', origin=origin, zone=zone, msg=err)
         call_trigger_service('/orio/pnp_cup/off')
         fail_state = origin if origin in ARM1_STATES else 'DECIDE_HUB'
         q2 = None
         try:
             try:
-                hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=4,
-                               desc="home to look for the lost item", pausable=False)
                 q2 = self._park_arm2()
+                hardware._move('arm1', hardware.pick_and_place_arm.reset_joints, duration=4,
+                               desc="straight home to look for the lost item", pausable=False)
                 out = self._search(userdata, origin, zone, n_before)
             except (Exception, KeyboardInterrupt) as exc:
                 if _stopping():
