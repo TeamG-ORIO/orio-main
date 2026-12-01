@@ -93,7 +93,9 @@ The vacuum check on arrival (before the drop in a zone or the output box) still 
      edges, 5 cm on the line between the zones), but no buffer on the side away from arm 2.
      On the table that is x 0.536–0.996, y −0.428…−0.031 (A) and 0.069…0.466 (B). They are
      left alone, except the zone arm 1 was placing into or picking from when it lost the
-     item. An item there within 15 cm of the taught zone position (what a zone pick
+     item, and not even that one if it held other items before the pick (what is there
+     may be one of them, unlabelled; only the ZED's count afterwards can say the item fell
+     back in). An item there within 15 cm of the taught zone position (what a zone pick
      accepts) is picked with the zone pick (through the zone's waypoint); elsewhere in the
      zone within arm 1's reach, with the table pick; further away it is beyond reach.
    - **Several items:** the one nearest where arm 1 lost it (its flange when the cup read

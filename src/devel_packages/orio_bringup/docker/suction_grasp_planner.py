@@ -55,6 +55,16 @@ EXCLUDE_PX_PARAM = "/orio/grasp_exclude_px"
 LAST_GRASP_PX_PARAM = "/orio/last_grasp_px"
 EXCLUDE_RADIUS_M = 0.05
 
+# Last try before the bin counts as empty (full_sequence.py sets this param after
+# --max-declines scans found no grasp): rank by seal x hold and ignore access, which can read
+# ~0 on every item of a loose pile of packets. Access is what keeps the cups off an item that
+# another rests on, so instead only spots on top of the pile count (nothing within TOP_RADIUS_M
+# more than TOP_TOL_M higher), and seal x hold must reach ACCESS_IGNORED_MIN_SCORE.
+IGNORE_ACCESS_PARAM = "/orio/grasp_ignore_access"
+ACCESS_IGNORED_MIN_SCORE = 0.30
+TOP_RADIUS_M = 0.03
+TOP_TOL_M = 0.010
+
 
 def align_hires(img, x0, y0, shape):
     """The part of a 1280x1024 Xtion colour frame on the 640x480 grid at twice its
@@ -253,8 +263,16 @@ class SuctionModel(object):
         p = self.T_cam_world.dot(np.append(np.asarray(xyz_world, dtype=np.float64), 1.0))
         return K[0, 0] * p[0] / p[2] + K[0, 2], K[1, 1] * p[1] / p[2] + K[1, 2], p[2]
 
+    def _top_of_pile(self, height):
+        """Cells with nothing within TOP_RADIUS_M more than TOP_TOL_M higher."""
+        from scipy.ndimage import maximum_filter
+        n = max(1, int(round(TOP_RADIUS_M / self.grid.cell)))
+        yy, xx = np.mgrid[-n:n + 1, -n:n + 1]
+        h = np.nan_to_num(np.asarray(height, dtype=np.float32), nan=0.0)
+        return h >= maximum_filter(h, footprint=(xx ** 2 + yy ** 2) <= n * n) - TOP_TOL_M
+
     def plan(self, depth_m, K, color=None, color_hires=None, seg_threshold=None, seg_mirror=False,
-             exclude_px=()):
+             exclude_px=(), ignore_access=False):
         """Best grasp for one depth image (metres; NaN or <= 0 invalid) and its 3x3 K, plus
         the registered RGB image when the checkpoint reads segmentation masks.
 
@@ -263,7 +281,8 @@ class SuctionModel(object):
         tilt_deg, n_masks (None without segmentation), and the maps (heightmap, prediction,
         instances) for the diagnostic panel. exclude_px: request-image pixels whose spots
         (EXCLUDE_RADIUS_M around the cell under each) are not chosen; n_excluded_cells says
-        how many cells that left out.
+        how many cells that left out. ignore_access: score is seal x hold on top-of-pile cells
+        only (see IGNORE_ACCESS_PARAM).
         """
         depth = np.asarray(depth_m, dtype=np.float32)
         depth = np.where(np.isfinite(depth) & (depth > 0), depth, 0.0).astype(np.float32)
@@ -290,6 +309,9 @@ class SuctionModel(object):
         hm = self._build_heightmap(depth, K, self.T_world_cam, self.table_z, self.grid, self.cfg.heightmap,
                                    instances=instances)
         p = self._predict(self.model, self._network_input(hm, self.channels), self.device)
+        if ignore_access:
+            top = self._top_of_pile(hm["height"])
+            p = dict(p, score=np.where(top[None], p["seal"] * p["hold"], 0.0).astype(np.float32))
         excluded = self._excluded_cells(hm, K, exclude_px)
         score = p["score"] if not excluded.any() else np.where(excluded[None], -1.0, p["score"])
         a, r, c = np.unravel_index(int(np.argmax(score)), score.shape)
@@ -328,6 +350,7 @@ class SuctionModel(object):
             "tilt_deg": float(np.degrees(np.arccos(np.clip(normal[2], -1.0, 1.0)))),
             "n_masks": None if instances is None else int(instances.max()),
             "n_excluded_cells": int(excluded.sum()),
+            "access_ignored": bool(ignore_access),
             "heightmap": hm,
             "prediction": p,
             "instances": instances,
@@ -593,32 +616,42 @@ class SuctionGraspPlanner(object):
         with open(path, "w") as f:
             json.dump(meta, f, indent=1)
 
-    def _plan_with_retries(self, depth, K, color, color_hires, exclude_px=()):
+    def _threshold(self, ignore_access):
+        return max(self._min_score, ACCESS_IGNORED_MIN_SCORE) if ignore_access else self._min_score
+
+    def _plan_with_retries(self, depth, K, color, color_hires, exclude_px=(), ignore_access=False):
         """Plan; if the frame has an item but no grasp good enough, plan the SAME frame
         again with a different segmentation (SEG_RETRIES) and keep the first good one.
         The models are deterministic, so a new camera frame of the same scene gives the
         same answer: a lower mask threshold or a mirrored input is what changes it (e.g.
         a box lying on another, missed at 0.5). A frame with no item at all is not
-        retried, so an empty bin still reads as empty."""
-        g = self._model.plan(depth, K, color, color_hires, exclude_px=exclude_px)
-        good = lambda r: r["n_masks"] != 0 and r["score"] >= self._min_score  # noqa: E731
-        if (good(g) or not self._seg_retries or self._model.seg is None or not g["n_masks"]):
+        retried, so an empty bin still reads as empty. With ignore_access, every segmentation
+        is tried, good or not, and the best grasp wins."""
+        g = self._model.plan(depth, K, color, color_hires, exclude_px=exclude_px,
+                             ignore_access=ignore_access)
+        min_score = self._threshold(ignore_access)
+        good = lambda r: r["n_masks"] != 0 and r["score"] >= min_score  # noqa: E731
+        if ((good(g) and not ignore_access) or not self._seg_retries or self._model.seg is None
+                or not g["n_masks"]):
             return g
         tries = [{"threshold": self._model.seg_threshold, "mirror": False, "score": g["score"],
                   "n_masks": g["n_masks"]}]
         best = g
         for n, (mirror, threshold) in enumerate(SEG_RETRIES, start=2):
             r = self._model.plan(depth, K, color, color_hires, seg_threshold=threshold,
-                                 seg_mirror=mirror, exclude_px=exclude_px)
+                                 seg_mirror=mirror, exclude_px=exclude_px,
+                                 ignore_access=ignore_access)
             tries.append({"threshold": threshold or self._model.seg_threshold, "mirror": mirror,
                           "score": r["score"], "n_masks": r["n_masks"]})
             r["seg_try"] = "seg retry %d/%d (%smask threshold %.2f)" % (
                 n, len(SEG_RETRIES) + 1, "mirrored, " if mirror else "",
                 threshold or self._model.seg_threshold)
-            if good(r):
+            if good(r) and not ignore_access:
                 best = r
                 break
-            if r["n_masks"] != 0 and r["score"] > best["score"]:
+            # With access ignored (the last scan before the bin counts as empty) every
+            # segmentation is tried and the best spot wins, not the first good one.
+            if r["n_masks"] != 0 and (r["score"] > best["score"] or not best["n_masks"]):
                 best = r
         best["seg_tries"] = tries
         return best
@@ -652,9 +685,11 @@ class SuctionGraspPlanner(object):
                 base = None
 
         exclude_px = [list(px)[:2] for px in (rospy.get_param(EXCLUDE_PX_PARAM, None) or [])]
+        ignore_access = bool(rospy.get_param(IGNORE_ACCESS_PARAM, False))
+        min_score = self._threshold(ignore_access)
         start = time.time()
         try:
-            g = self._plan_with_retries(depth, K, color, color_hires, exclude_px)
+            g = self._plan_with_retries(depth, K, color, color_hires, exclude_px, ignore_access)
         except ValueError as exc:
             if base:
                 try:
@@ -682,10 +717,12 @@ class SuctionGraspPlanner(object):
         if no_item:
             g["reject_reason"] = ("no item: only a table-sized mask (dropped)" if g["dropped_masks"]
                                   else "no item: no masks")
-        rejected = no_item or g["score"] < self._min_score
+        rejected = no_item or g["score"] < min_score
         g["accepted"] = not rejected
         summary = ("score %.3f (seal %.2f hold %.2f access %.2f) cups at %.0f deg, tilt %.1f deg"
                    % (g["score"], g["seal"], g["hold"], g["access"], g["angle_deg"], g["tilt_deg"]))
+        if ignore_access:
+            summary = "ACCESS IGNORED, seal x hold " + summary
         if g["n_masks"] is not None:
             summary += ", %d masks" % g["n_masks"]
         if g.get("seg_try"):
@@ -704,6 +741,7 @@ class SuctionGraspPlanner(object):
                     "seg_input": "1280x960" if color_hires is not None else "640x480",
                     "seg_try": g.get("seg_try"), "seg_tries": g.get("seg_tries"),
                     "exclude_px": exclude_px, "n_excluded_cells": g["n_excluded_cells"],
+                    "access_ignored": ignore_access, "min_score": min_score,
                     "plan_time_s": elapsed})
             except Exception as exc:  # noqa: BLE001
                 rospy.logwarn("Could not save grasp result: %s", exc)
@@ -719,7 +757,7 @@ class SuctionGraspPlanner(object):
             except Exception as exc:  # noqa: BLE001 - a diagnostic must never fail a pick
                 rospy.logwarn("Could not write grasp panel: %s", exc)
             try:   # the camera view alone, for the run dashboard
-                self._model.save_camera(base + "_camera.png", g, color, g["K"], self._min_score)
+                self._model.save_camera(base + "_camera.png", g, color, g["K"], min_score)
             except Exception as exc:  # noqa: BLE001
                 rospy.logwarn("Could not write grasp camera view: %s", exc)
 
@@ -727,15 +765,17 @@ class SuctionGraspPlanner(object):
             self._events.emit("suction", "plan", q=g["score"], seal=g["seal"], hold=g["hold"],
                               access=g["access"], angle_deg=g["angle_deg"], px=list(msg.center_px),
                               world=[float(v) for v in g["world_xyz"]], tilt_deg=g["tilt_deg"],
-                              n_masks=g["n_masks"], plan_time_s=elapsed, ok=not rejected)
+                              n_masks=g["n_masks"], plan_time_s=elapsed, ok=not rejected,
+                              access_ignored=ignore_access)
         if no_item:
             rospy.logwarn("Rejected grasp: %s (dropped masks %s; %.3fs)", g["reject_reason"],
                           g["dropped_masks"], elapsed)
             return PlanDexnetGraspResponse(msg, False, g["reject_reason"])
         if rejected:
-            rospy.logwarn("Rejected grasp: %s < min_score %.3f (%.3fs)", summary, self._min_score, elapsed)
+            rospy.logwarn("Rejected grasp: %s < min_score %.3f (%.3fs)", summary, min_score, elapsed)
             return PlanDexnetGraspResponse(
-                msg, False, "score %.4f below threshold %.3f" % (g["score"], self._min_score))
+                msg, False, "score %.4f below threshold %.3f%s" % (
+                    g["score"], min_score, " (access ignored)" if ignore_access else ""))
         rospy.loginfo("Planned suction grasp %s at px (%.0f, %.0f) in %.3fs",
                       summary, msg.center_px[0], msg.center_px[1], elapsed)
         rospy.set_param(LAST_GRASP_PX_PARAM, [float(msg.center_px[0]), float(msg.center_px[1])])

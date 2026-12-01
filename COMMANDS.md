@@ -128,17 +128,22 @@ Each run saves a log to `logging/demo/<timestamp>.log`.
   arm keeps going. It shows what went wrong, the suction, arm and zones now with buttons to
   change them, and the steps the arm can continue from (one marked RECOMMENDED). Without
   the dashboard (`--no-dashboard`, or it was closed) a separate recovery window opens.
-- If arm 1 drops an item on the way to a label zone or the output box, it finishes the move
+- If arm 1 drops an item on the way to a label zone or the output box (the suction falls to
+  open air, about 600; a weak seal that still holds the item doesn't count), it finishes the move
   it is in (smoothly, 2-3 s at most) and stops. Arm 2 stops and goes to labelling safe (if
   it isn't there already) while arm 1 goes straight home, and all three cameras look for the item on the table. Arm 1 picks it up,
   takes it straight to the waypoint nearest where it was going, and carries on from there. Items in the input zone are ignored, unless one
   sticks at least a quarter out of it and is the only item seen. The label zones are left
-  alone, except the one arm 1 was putting the item into or taking it from. Of several
+  alone, except the one arm 1 was putting the item into or taking it from (not if that zone
+  had other items in it too). Of several
   items, the one nearest where it was dropped is picked. If it is not on the table, the
   label zones are checked; an item from the bin that is in neither is taken to be back in
   the bin. If none of that works, the recovery panel opens. Each camera compares the table
   with its saved picture of it empty (`logging/table_ref/reference/`). Each search saves a
   picture to `logging/demo/<timestamp>.drops/`.
+- If 5 scans of the bin in a row find no grasp, arm 1 scans once more, this time ignoring the
+  access score (whether something lies on the item) and only picking from the top of the pile.
+  If that finds nothing either, the bin counts as empty.
 - When the bin is empty, arm 1's card says so and arm 1 only takes labelled items to the
   output. Refill the bin, then click **ITEMS ADDED** on the dashboard's input bin: the item
   window opens, and arm 1 starts picking once you confirm the item and expiry.

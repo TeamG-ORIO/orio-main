@@ -809,8 +809,9 @@ planner_bringup() {
     # view=camera / seg_max / seg=hires: restart a planner from before it wrote the
     # dashboard's camera-only view, dropped table-sized masks (SUCTION_SEG_MAX_MASK_FRAC)
     # or could segment the Xtion's high-res frames. seg_retry: from before it re-segmented a
-    # frame with an item but no good grasp (SUCTION_SEG_RETRIES).
-    local conf="planner=$PLANNER min_q=$MIN_Q panels=$PANELS view=camera seg_max=${SUCTION_SEG_MAX_MASK_FRAC:-default} seg=hires seg_retry=${SUCTION_SEG_RETRIES:-true}"
+    # frame with an item but no good grasp (SUCTION_SEG_RETRIES). ignore_access: from before
+    # it could ignore the access score on the last scan before the bin counts as empty.
+    local conf="planner=$PLANNER min_q=$MIN_Q panels=$PANELS view=camera seg_max=${SUCTION_SEG_MAX_MASK_FRAC:-default} seg=hires seg_retry=${SUCTION_SEG_RETRIES:-true} ignore_access"
     [ "$PLANNER" = suction ] && conf+=" checkpoint=$SUCTION_CKPT"
     if [ "$STACK_FRESH" -eq 0 ] && container_up "$PLANNER_CONTAINER" && conf_is planner "$conf"; then
         log "$PLANNER grasp planner already running (min score $MIN_Q)."

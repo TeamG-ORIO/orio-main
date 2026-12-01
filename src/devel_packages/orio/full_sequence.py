@@ -13,7 +13,8 @@ at start — with the pick path upgraded to everything dexnet_pnp.py learned:
     correction   : --offset-x/--offset-y world-frame metres, input-bin picks only;
                    the label zones have their own: --label-offset-x/y (arm 2's
                    label placement) and --zone-pick-offset-x/y (arm 1's zone pick)
-    declines     : --max-declines planner rejections in a row = empty bin →
+    declines     : --max-declines planner rejections in a row, then one more scan
+                   with the suction planner's access score ignored = empty bin →
                    keep emptying the zones; the dashboard's ITEMS ADDED (or
                    INTERVENE → FETCH_INPUT) picks again
     missed picks : cup came out empty → cup off, home, new grasp; after
@@ -140,6 +141,11 @@ VAC_THRESHOLD_LOW = 800
 # with the cup off, 585-615 sucking open air (a real miss), 640-880 an item held by an
 # imperfect seal, 1000-1500 a good seal.
 PNP_PICK_RAW_MIN = 800
+# While arm 1 carries an item, it counts as lost only at or below this raw reading: the cup
+# sucking open air. Real drops (11 on 22-23 Nov) settled at 613-656 within 0.2 s; an item on
+# a poor seal read a steady 740-790 all the way (zone B, 23 Nov), and calling that lost made
+# the recovery turn the cup off and drop it wherever the arm was.
+PNP_LOST_RAW_MAX = 700
 
 # How long arm 1 holds still over the drop with its cup off (zone A, zone B, output) before it
 # moves away (--pnp-release-s). Was 1.0 s; the label cup keeps its own 1.0 s.
@@ -174,6 +180,10 @@ DROPPED_SKILL_TOL_RAD = 0.05
 GRASP_EXCLUDE_PX_PARAM = "/orio/grasp_exclude_px"
 LAST_GRASP_PX_PARAM = "/orio/last_grasp_px"
 DEFAULT_IK_ALTERNATIVES = 4
+# After --max-declines scans found no grasp, one more scan with this param set before the bin
+# counts as empty: the suction planner then ignores the access score (seal x hold, top of the
+# pile only; see suction_grasp_planner.py). Cleared as soon as that scan is over.
+GRASP_IGNORE_ACCESS_PARAM = "/orio/grasp_ignore_access"
 
 PICK_BOUNDS = {'x_min': -0.2, 'x_max': 0.55, 'y_min': -0.8, 'y_max': -0.1,
                'z_min': 0.0, 'z_max': 0.5}
@@ -277,7 +287,7 @@ DROP_ARM2_WAIT_S = 60.0      # s arm 1 waits for arm 2 to reach a pause point
 # is not taken as the lost item: arm 1 stops within ~0.3 s, so the item lies near there.
 DROP_SPOT_MAX_M = 0.6
 # While arm 1 carries an item (the `carrying` blocks), its move stops the moment the pick cup
-# reads empty for this long: no has-item and the raw reading at or below --pnp-vacuum-min.
+# reads empty for this long: no has-item and the raw reading at or below PNP_LOST_RAW_MAX.
 # The raw reading comes every 0.1 s (pneumatic_control_recovery.py VAC_POLL_PERIOD).
 DROP_WATCH_S = 0.3
 # Stopping softly: a cancelled move ends at once at whatever speed the arm has (the control
@@ -477,14 +487,14 @@ def carrying(state, zone=None, n_before=0, depth=0.0):
         _carry = None
 
 
-def _item_lost(info, msg):
-    """Record what arm 1 was doing and where it was (for RecoverDrop) and return the
-    ItemDropped to raise. With drop recovery on, arm 2 is told to head home now rather than
-    when RecoverDrop starts."""
+def _item_lost(info, msg, q=None):
+    """Record what arm 1 was doing and where it was (joints q, else now; for RecoverDrop)
+    and return the ItemDropped to raise. With drop recovery on, arm 2 is told to head home
+    now rather than when RecoverDrop starts."""
     _drop.clear()
     _drop.update(info)
     try:   # the flange, straight down: the item fell about there
-        p = hardware._fk7(hardware.pick_and_place_arm.get_joints())[:3, 3]
+        p = hardware._fk7(hardware.pick_and_place_arm.get_joints() if q is None else q)[:3, 3]
         _drop['spot'] = (float(p[0]), float(p[1]))
     except Exception as exc:  # noqa: BLE001 — the search works without it
         log.warning("[DropRecovery] could not tell where arm 1 lost the item: %s", exc)
@@ -1178,11 +1188,12 @@ class RobotHardware:
             rate.sleep()
 
     def pnp_lost(self):
-        """True when the pick cup reads empty by assert_vacuum's measure (no has-item, raw at
-        or below --pnp-vacuum-min); never while its checks are off."""
+        """True when the pick cup reads empty: no has-item and the raw reading down at open
+        air (PNP_LOST_RAW_MAX, or --pnp-vacuum-min if lower). A weak seal that still holds the
+        item is not lost. Never while its checks are off."""
         if disable_pneumatics or no_pnp_vacuum_test or self.pnp_has_item:
             return False
-        return self.pnp_raw is None or self.pnp_raw <= pnp_pick_raw_min
+        return self.pnp_raw is None or self.pnp_raw <= min(pnp_pick_raw_min, PNP_LOST_RAW_MAX)
 
     def _watch_carry(self, empty_since, desc, issued, duration):
         """Arm 1 carries an item (_carry): once the cup has read empty for DROP_WATCH_S, the
@@ -1193,14 +1204,20 @@ class RobotHardware:
             return None, None
         now = time.monotonic()
         if empty_since is None:
+            try:   # where the item fell: the confirmation comes DROP_WATCH_S later
+                self._empty_q = list(self.pick_and_place_arm.get_joints())
+            except Exception:  # noqa: BLE001
+                self._empty_q = None
             return now, None
         if now - empty_since < DROP_WATCH_S:
             return empty_since, None
         left = issued + duration - now
         finish = left <= DROP_FINISH_S
         exc = _item_lost(_carry, "PNP lost the item during '%s' (has-item off, raw %s, needs "
-                                 "> %d): arm 1 %s" % (desc, self.pnp_raw, pnp_pick_raw_min,
-                                 "finished that move and stopped" if finish else "stopped there"))
+                                 "> %d): arm 1 %s" % (desc, self.pnp_raw,
+                                 min(pnp_pick_raw_min, PNP_LOST_RAW_MAX),
+                                 "finished that move and stopped" if finish else "stopped there"),
+                         q=getattr(self, '_empty_q', None))
         if finish:
             log.error("[Move] PNP lost the item during '%s' (raw %s): finishing this move "
                       "(%.1f s left), then looking for it", desc, self.pnp_raw, max(left, 0.0))
@@ -2651,14 +2668,19 @@ def _safe_execute(state_name, fn, userdata):
         return 'failed'
 
 
-def _assert_carrying(state, zone=None, n_before=0, depth=0.0):
-    """The pick cup's check that it still holds the item it carries. A failure raises
-    ItemDropped, with what arm 1 was doing recorded in _drop for RecoverDrop."""
-    try:
-        hardware.assert_vacuum('pnp', True)
-    except RuntimeError as exc:
-        raise _item_lost(dict(state=state, zone=zone, n_before=int(n_before or 0),
-                              depth=float(depth)), str(exc))
+def _assert_carrying(state, zone=None, n_before=0, depth=0.0, timeout=1.0):
+    """The pick cup's check that it still holds the item it carries: lost only when it reads
+    open air (RobotHardware.pnp_lost) for all of `timeout`, so a weak seal that holds it
+    passes. A failure raises ItemDropped, with what arm 1 was doing recorded in _drop for
+    RecoverDrop."""
+    deadline = time.monotonic() + timeout
+    while hardware.pnp_lost():
+        if time.monotonic() >= deadline:
+            raise _item_lost(dict(state=state, zone=zone, n_before=int(n_before or 0),
+                                  depth=float(depth)),
+                             "PNP vacuum lost the item (has-item off, raw %s, needs > %d)"
+                             % (hardware.pnp_raw, min(pnp_pick_raw_min, PNP_LOST_RAW_MAX)))
+        rospy.sleep(0.05)
 
 
 class HumanRecoveryArm1(smach.State):
@@ -2829,8 +2851,21 @@ class FetchInput(smach.State):
         _declines += 1
         arm_status.set('arm1', activity="%s (%d in a row), scanning again" % (what, _declines),
                        target=None)
-        if _declines >= opts.max_declines:
-            log.info("[FetchInput] %d declined grasps in a row (last: %s): input bin counts "
+        if _declines == opts.max_declines:
+            # Last try: often seal and hold are fine and only access (nothing resting on
+            # the item) reads ~0 on every packet of a loose pile.
+            log.warning("[FetchInput] Grasp declined: %s (%d/%d) — one more scan with the "
+                        "access score ignored", what, _declines, opts.max_declines)
+            rospy.set_param(GRASP_IGNORE_ACCESS_PARAM, True)
+            events.emit('grasp', 'ignore_access', declines=_declines)
+            arm_status.set('arm1', activity="No grasp in %d scans: one more, ignoring access"
+                           % _declines, target=None)
+            rospy.sleep(0.5)
+            return 'no_grasp'
+        _delete_param(GRASP_IGNORE_ACCESS_PARAM)
+        if _declines > opts.max_declines:
+            log.info("[FetchInput] %d declined grasps in a row, the last with access ignored "
+                     "(last: %s): input bin counts "
                      "as empty. Arm 1 keeps emptying the zones; add items (or move the "
                      "item), then click ITEMS ADDED on the dashboard's input bin.",
                      _declines, what)
@@ -2951,6 +2986,9 @@ class FetchInput(smach.State):
         finally:
             if excluded:
                 _delete_param(GRASP_EXCLUDE_PX_PARAM)
+        if _declines >= opts.max_declines:
+            log.info("[FetchInput] Picking the grasp found with the access score ignored")
+            _delete_param(GRASP_IGNORE_ACCESS_PARAM)
         _declines = 0  # a grasp the arm can reach; reset the streak
         hardware.pick_up_pre_joints, hardware.pick_up_final_joints = joints
         log.info("[FetchInput] IK pre_joints:   %s", np.round(hardware.pick_up_pre_joints, 4))
@@ -3616,9 +3654,16 @@ class RecoverDrop(smach.State):
         for attempt in range(opts.drop_pick_retries + 1):
             arm_status.set('arm1', activity="Lost item: looking for it on the table (cameras)",
                            target=None)
-            # The zone arm 1 was placing into or picking from is part of the search.
-            det = drop_finder.look(zone if origin in ('DROP_TO_ZONE', 'RETRIEVE') else None,
-                                   spot=_drop.get('spot'))
+            # The zone arm 1 was placing into or picking from is part of the search, unless
+            # it held other items before the pick: then what the cameras see there may be
+            # one of those (unlabelled), so it is left alone and only the ZED's count after
+            # the table search (_in_zones) can say the item fell back in.
+            search_zone = zone if (origin == 'DROP_TO_ZONE'
+                                   or (origin == 'RETRIEVE' and n_before <= 1)) else None
+            if origin == 'RETRIEVE' and search_zone is None and attempt == 0:
+                log.info("[DropRecovery] zone %s held %d items before the pick: the cameras "
+                         "leave it alone", zone, n_before)
+            det = drop_finder.look(search_zone, spot=_drop.get('spot'))
             log.info("[DropRecovery] cameras: %s (picture: %s)", det['reason'], det.get('image'))
             if not det['ok']:
                 if det.get('changed_frac', 0) > drop_finder.detector.stale_frac:
@@ -4185,6 +4230,7 @@ def main():
     opts = _parse_args()
     rospy.init_node('full_sequence_fsm')
     _delete_param(GRASP_EXCLUDE_PX_PARAM)   # a run that died mid-pick may have left one
+    _delete_param(GRASP_IGNORE_ACCESS_PARAM)
 
     if opts.check_only:
         return _check_only()
